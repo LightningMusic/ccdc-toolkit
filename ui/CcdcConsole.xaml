@@ -204,6 +204,7 @@
                 </StackPanel>
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                     <Button x:Name="RefreshButton" Content="Refresh" Style="{StaticResource Primary}"/>
+                    <Button x:Name="StartThreatHuntButton" Content="Start continuous threat hunt" ToolTip="Opens Invoke-ThreatHunt.ps1 -Continuous in its own window -- leave it running. Each pass re-checks accounts, services, ports, tasks and more against the last pass, and feeds the Administrators/Domain Admins cards above."/>
                     <Button x:Name="OpenLogsButton" Content="Open logs folder"/>
                 </StackPanel>
             </Grid>

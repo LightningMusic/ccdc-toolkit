@@ -387,6 +387,19 @@ Describe 'health verdicts behind the dashboard' {
         (Get-CcdcProtectedAccountsVerdict -Count 0).Status | Should Be 'Warn'
         (Get-CcdcProtectedAccountsVerdict -Count 3).Status | Should Be 'Good'
     }
+    It 'privileged groups: with no threat-hunt baseline, falls back to a bare headcount threshold' {
+        (Get-CcdcPrivilegedGroupVerdict -Title 'Administrators' -CurrentMembers @('Administrator', 'alice') -BaselineMembers $null -FallbackThreshold 3).Status | Should Be 'Good'
+        (Get-CcdcPrivilegedGroupVerdict -Title 'Administrators' -CurrentMembers @('a', 'b', 'c', 'd') -BaselineMembers $null -FallbackThreshold 3).Status | Should Be 'Warn'
+    }
+    It 'privileged groups: with a baseline, a member not in it is Bad and named -- not just a headcount' {
+        $v = Get-CcdcPrivilegedGroupVerdict -Title 'Domain Admins' -CurrentMembers @('Administrator', 'eviltwin') -BaselineMembers @('Administrator')
+        $v.Status | Should Be 'Bad'
+        $v.Detail | Should Match 'eviltwin'
+    }
+    It 'privileged groups: matching the baseline exactly is Good, even with several members' {
+        $v = Get-CcdcPrivilegedGroupVerdict -Title 'Administrators' -CurrentMembers @('Administrator', 'alice', 'bob') -BaselineMembers @('alice', 'Administrator', 'bob')
+        $v.Status | Should Be 'Good'
+    }
     It 'inventory: never run and stale are both warnings' {
         (Get-CcdcInventoryVerdict -AgeMinutes $null).Status | Should Be 'Warn'
         (Get-CcdcInventoryVerdict -AgeMinutes 500).Status | Should Be 'Warn'

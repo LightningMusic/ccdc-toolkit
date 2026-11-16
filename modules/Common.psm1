@@ -915,7 +915,7 @@ Export-ModuleMember -Function `
     Test-CcdcExecutableWebExtension, Get-CcdcWebShellFlags, `
     Test-CcdcRiskyFtpAuthorization, Get-CcdcIisAnswerSuggestion, `
     New-CcdcHealthCard, Get-CcdcFirewallVerdict, Get-CcdcServiceVerdict, `
-    Get-CcdcFailedLogonVerdict, Get-CcdcC2PortVerdict, Get-CcdcProtectedAccountsVerdict, `
+    Get-CcdcFailedLogonVerdict, Get-CcdcC2PortVerdict, Get-CcdcProtectedAccountsVerdict, Get-CcdcPrivilegedGroupVerdict, `
     Get-CcdcInventoryVerdict, Get-CcdcScoredServiceStatus, Get-CcdcOverallHealth, `
     Get-CcdcNameTamperFlag, Compare-CcdcBaselineSet, Get-CcdcBaselineAreaVerdict, `
     Get-CcdcPatchStatusVerdict, ConvertTo-CcdcHtmlText, Get-CcdcIncidentReportGap, `

@@ -121,7 +121,7 @@ try {
 # ---------------------------------------------------------------------------
 $script:ControlNames = @(
     'HealthPill', 'HealthPillText', 'HostText', 'DomainText', 'UserText', 'ElevatedText',
-    'RefreshButton', 'OpenLogsButton', 'ElevationBanner', 'ElevationBannerText',
+    'RefreshButton', 'StartThreatHuntButton', 'OpenLogsButton', 'ElevationBanner', 'ElevationBannerText',
     'HealthCards', 'ScoredGrid',
     'AccountScopeCombo', 'AccountFilterBox', 'AccountAdminOnlyCheck', 'AccountSearchButton', 'AccountGrid',
     'AccountResetButton', 'AccountDisableButton', 'AccountEnableButton',
@@ -387,16 +387,24 @@ try { $tcp = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | ForEach-Ob
 try { $udp = @(Get-NetUDPEndpoint -ErrorAction Stop | ForEach-Object { [int]$_.LocalPort } | Sort-Object -Unique) } catch { }
 $cards.Add((Get-CcdcC2PortVerdict -ListeningPorts $tcp))
 
-# privileged groups
+# privileged groups -- compared against Invoke-ThreatHunt.ps1's own last
+# saved baseline when one exists, so this card and the threat hunter can
+# never quietly disagree about who counts as "new." Falls back to a bare
+# headcount if no threat-hunt pass has ever run here.
+$threatHuntState = $null
+try {
+    $thStatePath = Join-Path (Join-Path $RepoRoot 'logs') 'threat-hunt-state.json'
+    if (Test-Path -LiteralPath $thStatePath) { $threatHuntState = Get-Content -LiteralPath $thStatePath -Raw | ConvertFrom-Json }
+} catch { }
+
 try {
     # Get-CcdcAdministratorsMember, not Get-LocalGroupMember: the latter
     # fails on a domain controller, which used to show this card as
     # "unknown" on the one box where it matters most.
     $adminResult = Get-CcdcAdministratorsMember
     if ($adminResult.Success) {
-        $localAdmins = @($adminResult.Members).Count
-        $st = if ($localAdmins -le 3) { 'Good' } else { 'Warn' }
-        $cards.Add((New-CcdcHealthCard -Title 'Administrators' -Status $st -Value "$localAdmins member(s)" -Detail "Read from the $($adminResult.Source). Every name in this group should be one you can account for."))
+        $baseline = if ($threatHuntState) { @($threatHuntState.LocalAdministrators) } else { $null }
+        $cards.Add((Get-CcdcPrivilegedGroupVerdict -Title 'Administrators' -CurrentMembers @($adminResult.Members) -BaselineMembers $baseline -FallbackThreshold 3))
     } else {
         $cards.Add((New-CcdcHealthCard -Title 'Administrators' -Status Unknown -Value 'unknown' -Detail "Could not read the Administrators group: $($adminResult.Message)"))
     }
@@ -405,9 +413,9 @@ try {
 }
 if (Get-Command Get-ADGroupMember -ErrorAction SilentlyContinue) {
     try {
-        $da = @(Get-ADGroupMember -Identity 'Domain Admins' -ErrorAction Stop).Count
-        $st = if ($da -le 4) { 'Good' } else { 'Warn' }
-        $cards.Add((New-CcdcHealthCard -Title 'Domain Admins' -Status $st -Value "$da member(s)" -Detail 'The group red team wants to be in. Any name here you did not put there is an incident.'))
+        $daMembers = @(Get-ADGroupMember -Identity 'Domain Admins' -ErrorAction Stop | ForEach-Object { $_.SamAccountName })
+        $baseline = if ($threatHuntState) { @($threatHuntState.DomainAdmins) } else { $null }
+        $cards.Add((Get-CcdcPrivilegedGroupVerdict -Title 'Domain Admins' -CurrentMembers $daMembers -BaselineMembers $baseline -FallbackThreshold 4))
     } catch { }
 }
 
@@ -1556,6 +1564,12 @@ foreach ($m in $script:Modules) {
 # Wiring
 # ---------------------------------------------------------------------------
 Register-UiClick -Button $ui.RefreshButton -Action { Update-Dashboard }
+Register-UiClick -Button $ui.StartThreatHuntButton -NotAnActionButton -Action {
+    $threatHuntPath = Join-Path $repoRoot 'modules\Invoke-ThreatHunt.ps1'
+    $ps = Join-Path $PSHOME 'powershell.exe'
+    Start-Process -FilePath $ps -ArgumentList @('-NoExit', '-ExecutionPolicy', 'Bypass', '-File', "`"$threatHuntPath`"", '-Continuous') | Out-Null
+    Write-UiLog -Level OK -Message "Opened Invoke-ThreatHunt.ps1 -Continuous in its own window. Leave it running -- Ctrl+C in that window to stop it. Refresh here after its first pass to see the Administrators/Domain Admins cards compare against its baseline instead of a bare headcount."
+}
 Register-UiClick -Button $ui.OpenLogsButton -NotAnActionButton -Action {
     Start-Process explorer.exe $session.LogRoot | Out-Null
     Write-UiLog -Level INFO -Message "Opened $($session.LogRoot)."

@@ -692,6 +692,48 @@ function Get-CcdcProtectedAccountsVerdict {
     return (New-CcdcHealthCard -Title 'Protected accounts' -Status Warn -Value 'none listed' -Detail 'If any account feeds a scored login check, rotating it fails that check instantly. Fill in ProtectedAccounts in config\answers.local.psd1 before rotating credentials.')
 }
 
+function Get-CcdcPrivilegedGroupVerdict {
+    <#
+    .SYNOPSIS
+        Is this privileged group's membership (Administrators, Domain
+        Admins, ...) the same set the last threat-hunt pass saw, or has
+        someone new shown up? Reuses Get-CcdcNewItems -- the SAME function
+        Invoke-ThreatHunt.ps1 itself diffs with -- so the dashboard and the
+        threat hunter can never quietly disagree about what counts as new.
+
+    .PARAMETER Title
+        Card title, e.g. 'Administrators' or 'Domain Admins'.
+
+    .PARAMETER CurrentMembers
+        Freshly-queried membership right now.
+
+    .PARAMETER BaselineMembers
+        The last threat-hunt pass's membership for this same group, or
+        $null if no threat-hunt baseline exists yet -- falls back to a
+        bare headcount threshold, the only signal available then.
+
+    .PARAMETER FallbackThreshold
+        Headcount above which the no-baseline fallback case warns.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Title,
+        [string[]]$CurrentMembers = @(),
+        $BaselineMembers = $null,
+        [int]$FallbackThreshold = 4
+    )
+    $count = @($CurrentMembers).Count
+    if ($null -eq $BaselineMembers) {
+        $st = if ($count -le $FallbackThreshold) { 'Good' } else { 'Warn' }
+        return (New-CcdcHealthCard -Title $Title -Status $st -Value "$count member(s)" -Detail 'No threat-hunt baseline yet (run Invoke-ThreatHunt.ps1 once) -- this is just a headcount, not a check against who SHOULD be here.')
+    }
+    $new = @(Get-CcdcNewItems -Previous $BaselineMembers -Current $CurrentMembers)
+    if ($new.Count -gt 0) {
+        return (New-CcdcHealthCard -Title $Title -Status Bad -Value "$count member(s), $($new.Count) NEW" -Detail "New since the last threat hunt: $($new -join ', '). Verify this was your team -- the Accounts tab's Admins-only filter shows everyone with privilege right now.")
+    }
+    return (New-CcdcHealthCard -Title $Title -Status Good -Value "$count member(s)" -Detail 'Matches the last threat-hunt pass -- nobody new.')
+}
+
 function Get-CcdcInventoryVerdict {
     [CmdletBinding()]
     param([Nullable[int]]$AgeMinutes, [int]$StaleAt = 120)
