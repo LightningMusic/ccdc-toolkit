@@ -61,6 +61,7 @@ function Show-Menu {
     Write-Host "  [23] Collect evidence                  (read-only -- event logs, a TCP snapshot, Splunk forwarder's own logs)"
     Write-Host "  [24] Watch logons                      (read-only -- who's on now, plus 4624/4625 events by name)"
     Write-Host ""
+    Write-Host "  [A] Run AUTOPILOT                      (runs the RUNBOOK's safe, ordered steps for you -- asks at the few points that still need you)" -ForegroundColor Cyan
     Write-Host "  [W] Open the toolkit WINDOW            (health dashboard, scored services, accounts, services)" -ForegroundColor Cyan
     Write-Host "  [Q] Quit"
     Write-Host ""
@@ -108,6 +109,18 @@ if (-not (Test-Path (Join-Path $root 'logs'))) {
 # Start-CcdcSession restricts logs\ (see Protect-CcdcSensitiveFolder in
 # Common.psm1): best-effort, harmless if it can't apply.
 Protect-CcdcSensitiveFolder -Path $configDir
+# modules\/ui\/configs\ are this toolkit's own check logic and the data
+# (the exposure catalogue, known-tool-names list) that logic reads --
+# nothing else protected them, so a lower-privileged foothold on this box
+# could otherwise edit a check to quietly stop flagging something. Same
+# caveat as every other use of this function: if red team already has
+# Administrator/SYSTEM, this isn't a boundary, since that's the same
+# access level this toolkit itself needs to run. docs\/tests\/lab\ and
+# the root entry script are left alone on purpose -- dev-facing, and this
+# function only takes a folder, not a single file.
+foreach ($selfDir in 'modules', 'ui', 'configs') {
+    Protect-CcdcSensitiveFolder -Path (Join-Path $root $selfDir)
+}
 
 $answersTemplate = Join-Path $configDir 'answers.template.psd1'
 $answersLocal = Join-Path $configDir 'answers.local.psd1'
@@ -239,6 +252,9 @@ if ((Test-Path $answersTemplate) -and -not (Test-Path $answersLocal)) {
         }
         '24' {
             Invoke-MenuAction { & (Join-Path $modulesPath 'Invoke-LogonWatch.ps1') }
+        }
+        'A' {
+            Invoke-MenuAction { & (Join-Path $modulesPath 'Invoke-CcdcAutopilot.ps1') }
         }
         'W' {
             # Its own process on purpose: the window runs its own message loop,

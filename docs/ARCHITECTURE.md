@@ -312,6 +312,55 @@ this case (`Get-CcdcScoredServiceList` in `Common.psm1`), so it isn't
   and treating 0x1F as routine would normalize a signal that should
   always get a second look, not just the first time it's seen.
 
+- **Autopilot.** `modules/Invoke-CcdcAutopilot.ps1`, menu `[A]` — a
+  sequencer for competition-day pressure specifically: forgetting a step,
+  running things out of order, or just not managing to get through the
+  numbered menu correctly under stress. It is NOT a new execution engine
+  and NOT an unattended-automation tool — every step calls the SAME
+  module the menu already calls, in the CURRENT session rather than a
+  child process, so every existing safety gate (credential hardening's
+  `ProtectedAccounts` "type NONE" gate, AD hardening's two raw
+  `Read-Host` prompts, DNS's `-DisableRecursion` warning) fires exactly
+  as it would from the menu. Nothing in this toolkit is built to run
+  fully unattended, confirmed directly while building this: no generic
+  "skip every prompt" switch exists anywhere, and the two prompts inside
+  `Invoke-ADHardening.ps1` have no bypass parameter at all. Working
+  around that in just this one script would trade a forgotten-step risk
+  for a worse, silent one, so autopilot doesn't try.
+
+  What it DOES automate: the RUNBOOK's own order; a de-admin sweep (new
+  shared `Get-CcdcPrivilegedAccountReport` in `Common.psm1`, extracted
+  from the admin console window's own "Admins only" filter for the same
+  reason `New-CcdcHardeningGpo` was extracted earlier — two places
+  independently deciding who counts as privileged is exactly the kind of
+  drift this project has already hit once) that gathers and lists every
+  Domain/Enterprise/Schema Admins or local Administrators membership,
+  asks one "type YES", and — confirmed live by this session's own
+  testing, not just assumed — never touches the account actually running
+  it, even if that account shows up in the list; and opening the two
+  continuous watchers (`Invoke-ThreatHunt.ps1`, `Invoke-LogonWatch.ps1`,
+  both `-Continuous`) each in their own window at the end, reusing
+  `Get-CcdcModuleLaunchArgs` and the exact `Start-Process` idiom the
+  window's own threat-hunt button already uses — `Invoke-LogonWatch.ps1
+  -Continuous` had never been automated anywhere before this.
+
+  What it leaves manual every time, deliberately: resetting the password
+  on the one account you're actually using (it's the identity autopilot
+  itself is running as), full credential rotation (matches the team's
+  already-made de-admin-sweep-first decision), and DNS's
+  `-DisableRecursion` (needs its own `-AllowDisableDnsRecursion` switch).
+  One step throwing doesn't stop the rest (`Invoke-CcdcAutopilotStep`'s
+  try/catch-and-continue, same philosophy as the menu's own
+  `Invoke-MenuAction` minus its blocking trailing `Read-Host`, which must
+  never be reused here). Tested end-to-end (`tests\Autopilot.Tests.ps1`)
+  against the REAL script with the 9 modules it calls replaced by
+  trivial recording stand-ins, rather than against fakes of each
+  module's own cmdlets — several of those real modules would otherwise
+  try to touch real firewall rules or install a real Sysmon driver
+  during a test run; autopilot's own value is the sequencing/gating
+  logic around those calls, not re-exercising each module's separately-
+  tested hardening logic.
+
 - **Sysmon + Splunk Universal Forwarder.** `modules/Install-Sysmon.ps1`
   and `modules/Install-SplunkForwarder.ps1` — local-host scope (see "Why
   per-host, not fleet-wide" below), not the originally-imagined
@@ -419,7 +468,25 @@ this case (`Get-CcdcScoredServiceList` in `Common.psm1`), so it isn't
     box where red team already has Administrator, this isn't a real
     boundary, since that's the access level being granted here too — but
     it's free, and it does stop a lower-privileged account or process on
-    a shared box from reading this toolkit's own sensitive output.
+    a shared box from reading this toolkit's own sensitive output. The
+    same call now also restricts `modules\`, `ui\`, and `configs\` —
+    this toolkit's own check logic and the data it reads (the exposure
+    catalogue, the known-tool-names list) — for the same reason and the
+    same honest limit: it stops a lower-privileged foothold from quietly
+    editing a check, not an attacker who already has what this toolkit
+    itself needs to run. `docs\`/`tests\`/`lab\` and the root entry
+    script are left alone on purpose: dev-facing, and the function only
+    takes a folder, not a single file.
+  - **Toolkit self-watch.** `Invoke-ConfigBaseline.ps1`'s auto-discovery
+    (web roots, the DNS folder) now also adds `modules\`, `ui\`, and
+    `configs\` under this toolkit's own install root — the ACL change
+    above stops a LOWER-privileged edit; this is what catches one from
+    someone who already has the access the ACL can't exclude. Same
+    hash-and-rename detection already proven on web content (a content
+    change by hash, a sneaky rename via trailing space/homoglyph/RTL
+    override) now also covers this toolkit's own scripts and catalogue
+    data, not just what it's defending. Still only as good as the next
+    `-Action Verify` pass actually being run.
   - **Admin console escape hatch.** The "run a custom command" option
     now explicitly warns that the exact command text lands in the
     plaintext session transcript — never type a password into it

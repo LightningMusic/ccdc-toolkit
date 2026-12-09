@@ -23,6 +23,20 @@ those under time pressure. Print it or keep it open in a second window.
 - [ ] You know your rules packet's answer on source-IP restriction (see
       `docs/SECURITY.md`) — don't guess this live.
 
+## Fast path: menu [A], Autopilot
+
+Steps 3–14 below, run in order automatically, if you'd rather not navigate
+the numbered menu under pressure. It calls the exact same modules the menu
+does, in this same session, so it still stops and asks at every point that
+already needs a decision today: the de-admin sweep's list-then-confirm,
+AD hardening's two prompts, the known-exploit audit's fix confirmation.
+It does NOT reset your own password (step 7 below — that's the identity
+it's running as), run full credential rotation, or touch DNS recursion
+unless you pass `-AllowDisableDnsRecursion`. One step failing doesn't stop
+the rest. Still worth knowing the manual steps below once, even if you
+plan to use this — autopilot is a sequencer, not a substitute for
+understanding what each step actually does.
+
 ## On the box, in order
 
 1. **Verify elevation and execution policy.** `Set-ExecutionPolicy
@@ -114,7 +128,11 @@ those under time pressure. Print it or keep it open in a second window.
     hardening steps, not first. On the AD/DNS/DHCP box this also captures
     DHCP scope/option/authorized-server state (same high-stakes tier as DNS
     zone files) and the threat hunt diffs DHCP reservations and GPO links
-    pass-to-pass, same as DNS records.
+    pass-to-pass, same as DNS records. It now also auto-watches this
+    toolkit's OWN `modules\`/`ui\`/`configs\` folders — if a script or the
+    exposure catalogue gets edited on this box later, **[18] Verify** is
+    what will actually show that, so re-run it if the toolkit's own
+    behavior ever seems off mid-round, not just at the end.
 14. **[9] Start threat-hunt watching**, in its own window, running
    continuously (`.\modules\Invoke-ThreatHunt.ps1 -Continuous` called
    directly, not through the menu). Its first pass is NOT a clean-slate

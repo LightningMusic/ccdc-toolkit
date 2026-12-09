@@ -195,6 +195,17 @@ if (-not $NoAutoWatch -and $Action -eq 'Capture') {
     $dnsDir = Join-Path $env:SystemRoot 'System32\dns'
     if (Test-Path -LiteralPath $dnsDir) { $auto.Add($dnsDir) }
 
+    # This toolkit's OWN check logic and data (modules\, ui\, configs\) is
+    # otherwise unverified -- nothing stops a later edit to a script or the
+    # exposure catalogue from quietly changing what "clean" means. Watching
+    # it the same way as everything else means a later Verify catches a
+    # changed file by hash AND a sneaky rename (trailing space, homoglyph,
+    # RTL override) the same way it would on a web root.
+    foreach ($selfDir in 'modules', 'ui', 'configs') {
+        $p = Join-Path $session.RootPath $selfDir
+        if (Test-Path -LiteralPath $p) { $auto.Add($p) }
+    }
+
     foreach ($p in $auto) {
         if ($p -and (Test-Path -LiteralPath $p) -and -not $allWatchPaths.Contains($p)) {
             $allWatchPaths.Add($p)

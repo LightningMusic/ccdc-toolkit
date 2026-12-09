@@ -299,3 +299,40 @@ needs Domain Admin access fast (during an active incident, say), an
 undocumented account helps nobody. Share it with your team through
 whatever channel you'd use for any other credential, the same day it's
 created.
+
+## What stops red team from editing the toolkit itself, once it's on a box
+
+Two different things, deliberately: a narrow access boundary, and a
+detection net behind it — because the access boundary alone has a ceiling
+that can't be engineered around.
+
+**Access boundary (prevention, but only against a LOWER-privileged
+foothold).** `Protect-CcdcSensitiveFolder` (see `modules/Common.psm1`)
+restricts `config\` (the answer file), `logs\`, `modules\`, `ui\`, and
+`configs\` to Administrators/SYSTEM/the current user, reapplied every
+time the main menu starts. This is a real boundary against a web shell
+running as an IIS app-pool identity, a limited account, or anything else
+on the box that isn't already an admin — it genuinely can't read or write
+any of those folders. It is NOT a boundary against red team having local
+Administrator or SYSTEM, because this toolkit needs that same access
+level to do its own job (change firewall rules, AD, services). Any ACL
+that could lock an attacking admin out would lock the operator out too —
+there is no permission this toolkit could set that survives someone who
+can already set permissions. This is the same honest limit this document
+already states for the fingerprintable-artifact-name mitigation above;
+it applies here for the same reason.
+
+**Detection (behind that ceiling).** `Invoke-ConfigBaseline.ps1` already
+exists to hash and watch a set of paths for exactly this class of
+tampering — a changed file by content hash, or a sneaky rename via a
+trailing space, a homoglyph, or a right-to-left override character, all
+invisible to a casual glance at Explorer. Its auto-discovery now adds
+`modules\`, `ui\`, and `configs\` (this toolkit's own scripts and the
+data they read — the exposure catalogue, the known-tool-names list) to
+what gets watched, the same way it already auto-discovers a web root or
+the DNS folder. This is what actually matters once Administrator is
+already in play: it can't stop the edit, but a later `-Action Verify`
+pass will show it. It is only as good as that Verify pass actually being
+run — see `docs/RUNBOOK.md`'s baseline step, and consider re-running
+Verify specifically if anything about the toolkit's own behavior starts
+looking wrong mid-round.

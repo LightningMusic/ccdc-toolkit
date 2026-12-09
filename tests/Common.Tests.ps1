@@ -176,6 +176,45 @@ Describe 'Protect-CcdcSensitiveFolder (Windows ACLs)' {
     }
 }
 
+Describe 'Get-CcdcPrivilegedAccountReport' {
+    BeforeAll {
+        Import-Module (Join-Path $script:RepoRoot 'modules\Common.psm1') -Force
+        function global:Get-ADUser {
+            param($Filter, $Properties, $ErrorAction)
+            [pscustomobject]@{ SamAccountName = 'alice'; MemberOf = @('CN=Domain Admins,OU=Groups,DC=lab,DC=local', 'CN=Everyone Else,OU=Groups,DC=lab,DC=local') }
+            [pscustomobject]@{ SamAccountName = 'bob'; MemberOf = @('CN=Everyone Else,OU=Groups,DC=lab,DC=local') }
+            [pscustomobject]@{ SamAccountName = 'websvc$'; MemberOf = @('CN=Enterprise Admins,OU=Groups,DC=lab,DC=local') }
+        }
+        function global:Get-LocalGroupMember {
+            param($Group, $ErrorAction)
+            if ($Group -ne 'Administrators') { throw "unexpected group $Group" }
+            [pscustomobject]@{ Name = 'LOCALHOST\carol' }
+        }
+        function global:Test-CcdcDomainController { $false }
+    }
+    AfterAll {
+        Remove-Item Function:\Get-ADUser, Function:\Get-LocalGroupMember, Function:\Test-CcdcDomainController -ErrorAction SilentlyContinue
+    }
+
+    It 'reports an AD account for each privileged group it belongs to, and never a non-privileged group' {
+        $report = @(Get-CcdcPrivilegedAccountReport)
+        (@($report | Where-Object { $_.Name -eq 'alice' -and $_.Group -eq 'Domain Admins' }).Count) | Should Be 1
+        (@($report | Where-Object { $_.Name -eq 'alice' -and $_.Group -eq 'Everyone Else' }).Count) | Should Be 0
+    }
+    It 'leaves out an account in no privileged group at all' {
+        $report = @(Get-CcdcPrivilegedAccountReport)
+        (@($report | Where-Object { $_.Name -eq 'bob' }).Count) | Should Be 0
+    }
+    It 'does NOT exclude a computer account (trailing $) -- one in a privileged group is itself a finding' {
+        $report = @(Get-CcdcPrivilegedAccountReport)
+        (@($report | Where-Object { $_.Name -eq 'websvc$' -and $_.Group -eq 'Enterprise Admins' }).Count) | Should Be 1
+    }
+    It 'includes the local Administrators group, tagged with Scope Local' {
+        $report = @(Get-CcdcPrivilegedAccountReport)
+        (@($report | Where-Object { $_.Name -eq 'carol' -and $_.Scope -eq 'Local' -and $_.Group -eq 'Administrators' }).Count) | Should Be 1
+    }
+}
+
 Describe 'elevation and target context' {
     BeforeAll { Import-Module (Join-Path $script:RepoRoot 'modules\Common.psm1') -Force }
 

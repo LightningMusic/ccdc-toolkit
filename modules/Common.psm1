@@ -824,6 +824,64 @@ function Get-CcdcAdministratorsMember {
     }
 }
 
+function Get-CcdcPrivilegedAccountReport {
+    <#
+    .SYNOPSIS
+        Every account currently in a privileged group on this box: Domain
+        Admins/Enterprise Admins/Schema Admins/the (AD-replicated)
+        Administrators group when domain-joined with AD access, plus the
+        local Administrators group when this box has one.
+
+    .DESCRIPTION
+        The same 4-group definition the admin console window's own
+        "Admins only" filter already uses (ui\Start-CcdcConsole.ps1's
+        $script:WorkAccounts) -- extracted here so Invoke-CcdcAutopilot.ps1
+        can ask the same question without a human picking an AD-vs-local
+        scope first, and so the window and autopilot can't quietly
+        disagree about who counts as privileged. Skips the local
+        Administrators check on a domain controller, which has no local
+        SAM database (see Get-CcdcAdministratorsMember) -- on a DC, the AD
+        check alone already covers BUILTIN\Administrators via MemberOf.
+
+    .OUTPUTS
+        [pscustomobject[]] with Name, Scope ('AD'/'Local'), Group. One row
+        per (account, group) pair, so an account in two privileged groups
+        appears twice, once per group. Computer accounts (trailing $) are
+        NOT excluded -- one sitting in a privileged group is itself a real
+        finding, not noise to filter out.
+    #>
+    [CmdletBinding()]
+    param()
+
+    $privilegedAdGroups = 'Domain Admins', 'Enterprise Admins', 'Schema Admins', 'Administrators'
+    $report = New-Object System.Collections.Generic.List[object]
+
+    if (Get-Command -Name Get-ADUser -ErrorAction SilentlyContinue) {
+        try {
+            foreach ($u in (Get-ADUser -Filter * -Properties MemberOf -ErrorAction Stop)) {
+                $groups = @($u.MemberOf | ForEach-Object { ($_ -split ',')[0] -replace '^CN=', '' } | Where-Object { $privilegedAdGroups -contains $_ })
+                foreach ($g in $groups) {
+                    $report.Add([pscustomobject]@{ Name = $u.SamAccountName; Scope = 'AD'; Group = $g })
+                }
+            }
+        } catch {
+            Write-CcdcLog -Level WARN -Message "Couldn't read AD group membership for the privileged-account report ($($_.Exception.Message))."
+        }
+    }
+
+    if (-not (Test-CcdcDomainController) -and (Get-Command -Name Get-LocalGroupMember -ErrorAction SilentlyContinue)) {
+        try {
+            foreach ($m in (Get-LocalGroupMember -Group 'Administrators' -ErrorAction Stop)) {
+                $report.Add([pscustomobject]@{ Name = ($m.Name -split '\\')[-1]; Scope = 'Local'; Group = 'Administrators' })
+            }
+        } catch {
+            Write-CcdcLog -Level WARN -Message "Couldn't read the local Administrators group for the privileged-account report ($($_.Exception.Message))."
+        }
+    }
+
+    return $report.ToArray()
+}
+
 function Get-CcdcScoredServiceList {
     <#
     .SYNOPSIS
@@ -946,4 +1004,4 @@ Export-ModuleMember -Function `
     ConvertFrom-CcdcLogonEventXml, ConvertFrom-CcdcQuserText, Test-CcdcDomainController, `
     ConvertFrom-CcdcKerberosServiceTicketEventXml, ConvertFrom-CcdcKerberosTgtEventXml, `
     Get-CcdcKerberoastingBurst, Get-CcdcShortHash, Get-CcdcKeyCredentialFingerprint, Get-CcdcDelegationStateText, `
-    Test-CcdcForgedTicketStatus
+    Test-CcdcForgedTicketStatus, Get-CcdcPrivilegedAccountReport
