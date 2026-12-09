@@ -251,6 +251,17 @@ function global:Get-CimInstance {
         # DomainRole 5 = primary domain controller, 3 = member server.
         return [pscustomobject]@{ DomainRole = $(if ($global:IsDc) { 5 } else { 3 }) }
     }
+    if ($ClassName -eq 'Win32_Process') {
+        [pscustomobject]@{ Name = 'svchost.exe'; ProcessId = 500; ParentProcessId = 4 }
+        if ($global:Tampered) {
+            # CVE-2026-142748 ("NemesIIS") shape: IIS's worker process
+            # spawned a shell -- something it essentially never does
+            # legitimately.
+            [pscustomobject]@{ Name = 'w3wp.exe'; ProcessId = 600; ParentProcessId = 500 }
+            [pscustomobject]@{ Name = 'cmd.exe'; ProcessId = 601; ParentProcessId = 600 }
+        }
+        return
+    }
     if ($ClassName -ne 'Win32_Service') { return }
 
     if ($Filter) {

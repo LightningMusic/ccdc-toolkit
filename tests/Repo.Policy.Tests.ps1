@@ -186,6 +186,11 @@ Describe 'nothing environment-specific or fingerprintable in a public repo' {
                     # 4-part runs anywhere inside those longer dotted numbers,
                     # not an IPv4 literal.
                     if ($f.Name -eq 'Invoke-ExploitAudit.ps1' -and $line -match "1\.3\.6\.1\.5\.5\.7\.3\.2.*2\.5\.29\.37\.0") { continue }
+                    # Same file's CVE-2026-142748 check compares the real
+                    # .NET Framework file version (e.g. System.Web.dll)
+                    # against known-fixed thresholds -- a version literal
+                    # like 4.8.0.0, not an IPv4 address.
+                    if ($f.Name -eq 'Invoke-ExploitAudit.ps1' -and $line -match '\[version\]') { continue }
                     $bad += "$(Get-RelativeName $f):$n $($m.Value)"
                 }
             }

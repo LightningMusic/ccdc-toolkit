@@ -478,6 +478,29 @@ function Invoke-HuntPass {
         Write-CcdcLog -Level INFO -Message "Get-Process not available — skipping process check."
     }
 
+    # -- w3wp.exe spawning a child process (always re-reported) ---------
+    # IIS worker processes essentially never legitimately spawn a child.
+    # This is exactly what a successful RCE through an IIS/ASP.NET web
+    # app looks like from the process tree -- CVE-2026-142748 ("NemesIIS")
+    # specifically, or any other IIS web-shell RCE in general. Get-Process
+    # has no parent-PID property in Windows PowerShell 5.1; Win32_Process
+    # does (ParentProcessId).
+    if (Get-Command -Name Get-CimInstance -ErrorAction SilentlyContinue) {
+        $w3wpOutcome = Invoke-CcdcSafe -Target 'processes' -Action 'check for w3wp.exe spawning a child process' -ScriptBlock {
+            $procs = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)
+            $w3wpIds = @($procs | Where-Object { $_.Name -eq 'w3wp.exe' } | ForEach-Object { $_.ProcessId })
+            @($procs | Where-Object { $w3wpIds -contains $_.ParentProcessId } |
+                ForEach-Object { "$($_.Name) (PID $($_.ProcessId)) spawned by w3wp.exe (PID $($_.ParentProcessId))" })
+        }
+        if ($w3wpOutcome.Success) {
+            foreach ($hit in @($w3wpOutcome.Value)) {
+                Write-CcdcLog -Level ERROR -Message "IIS worker process spawned a child process — IIS worker processes essentially never do this legitimately. Likely RCE (CVE-2026-142748 or a web shell): $hit"
+            }
+        }
+    } else {
+        Write-CcdcLog -Level INFO -Message "Get-CimInstance not available — skipping the w3wp.exe child-process check."
+    }
+
     # -- Listening TCP ports (diffed) ------------------------------------
     if (Get-Command -Name Get-NetTCPConnection -ErrorAction SilentlyContinue) {
         $portOutcome = Invoke-CcdcSafe -Target 'network' -Action 'list listening TCP ports' -ScriptBlock {
@@ -956,7 +979,13 @@ function Invoke-HuntPass {
         $env:TEMP,
         $(if ($env:SystemRoot) { Join-Path $env:SystemRoot 'Temp' }),
         $(if ($env:USERPROFILE) { Join-Path $env:USERPROFILE 'Downloads' }),
-        'C:\Users\Public'
+        'C:\Users\Public',
+        # CVE-2026-142748 ("NemesIIS") compiles its injected code here --
+        # both bitnesses, both .NET Framework branches that are affected.
+        $(if ($env:SystemRoot) { Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\Temporary ASP.NET Files' }),
+        $(if ($env:SystemRoot) { Join-Path $env:SystemRoot 'Microsoft.NET\Framework\v4.0.30319\Temporary ASP.NET Files' }),
+        $(if ($env:SystemRoot) { Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v2.0.50727\Temporary ASP.NET Files' }),
+        $(if ($env:SystemRoot) { Join-Path $env:SystemRoot 'Microsoft.NET\Framework\v2.0.50727\Temporary ASP.NET Files' })
     ) | Where-Object { $_ -and (Test-Path -Path $_ -ErrorAction SilentlyContinue) } | Select-Object -Unique
 
     if ($rootsToScan.Count -gt 0) {

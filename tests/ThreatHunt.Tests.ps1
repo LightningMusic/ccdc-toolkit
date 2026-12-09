@@ -106,6 +106,10 @@ Describe 'Invoke-ThreatHunt: first pass with red team already present' {
         (Test-LogHas $script:Pass1 'Not a domain controller.*skipping live Kerberoasting') | Should Be $true
         (Test-LogHas $script:Pass1 'kaliuser requested') | Should Be $false
     }
+    It 'stays silent about w3wp.exe when nothing untoward is happening (no false positive)' {
+        if (-not $script:Engine) { return }
+        (Test-LogHas $script:Pass1 'IIS worker process spawned a child process') | Should Be $false
+    }
 }
 
 Describe 'Invoke-ThreatHunt: second pass shows only what changed' {
@@ -194,6 +198,10 @@ Describe 'Invoke-ThreatHunt: red team switched the defences off' {
     It 'notices that the Security log was cleared' {
         if (-not $script:Engine) { return }
         (Test-LogHas $script:TPass '\[ERROR\].*Security event log has been CLEARED') | Should Be $true
+    }
+    It 'notices w3wp.exe spawning a child process -- the CVE-2026-142748/web-shell RCE shape' {
+        if (-not $script:Engine) { return }
+        (Test-LogHas $script:TPass '\[ERROR\].*IIS worker process spawned a child process.*cmd\.exe.*spawned by w3wp\.exe') | Should Be $true
     }
 }
 

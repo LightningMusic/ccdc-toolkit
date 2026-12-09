@@ -219,6 +219,17 @@ this case (`Get-CcdcScoredServiceList` in `Common.psm1`), so it isn't
   re-read every 10 minutes under time pressure, but "here's what changed"
   is exactly what's actionable.
 
+  Two additions for CVE-2026-142748 ("NemesIIS", see the known-exploit
+  audit's own entry for the full writeup): the staging-location scan's
+  root list now also includes the four `Temporary ASP.NET Files` folders
+  (both bitnesses, both affected .NET Framework branches) where this
+  exploit's injected code gets compiled to; and a new always-on check
+  flags `w3wp.exe` (the IIS worker process) spawning ANY child process at
+  all — something it essentially never does legitimately, and exactly
+  the process-tree shape of a successful RCE through this CVE or any
+  other IIS web-shell. `Get-Process` has no parent-PID property on
+  Windows PowerShell 5.1; `Win32_Process`'s `ParentProcessId` does.
+
   First run on a box always establishes a baseline with nothing to diff
   against yet — but that's NOT the same as assuming the box is clean.
   Silently folding whatever's already there into the baseline would mean
@@ -763,7 +774,26 @@ this case (`Get-CcdcScoredServiceList` in `Common.psm1`), so it isn't
   without re-running the whole catalogue. Deliberately scoped to
   configuration, not patch level — `Invoke-ConfigBaseline.ps1` already
   reports how far behind on updates a box is, and duplicating that here
-  would just be two places to keep in sync.
+  would just be two places to keep in sync. **One deliberate exception:**
+  `NEMESIIS_CVE_2026_142748` checks the installed `System.Web.dll` file
+  version directly against known-fixed thresholds for CVE-2026-142748
+  ("NemesIIS") — an unauthenticated, single-HTTP-request RCE in classic
+  ASP.NET on .NET Framework hosted on IIS (CVSS 9.8, confirmed actively
+  exploited and in CISA's KEV catalogue; a coach's forwarded advisory
+  prompted this). A generic "how far behind" patch metric doesn't answer
+  "are we exposed to THIS specific, actively-exploited CVE right now,"
+  which is what matters under competition time pressure for a named
+  emergency, so this one gets its own direct check despite the general
+  rule above. The fixed-version thresholds are sourced from public vendor
+  reporting (OffSeq/watchTowr/Tenable), not independently confirmed
+  against Microsoft's own CVRF data for this CVE (its Update Guide page
+  is a JS app this toolkit can't render) — a clean result is a strong
+  signal, not an absolute guarantee; the Fix text names the two KBs that
+  matter for this team's real Server 2019/2022 hosts specifically.
+  `SafeFix = $false` and there is no automated `-Fix` for it: the real
+  remediation is installing the December 2026 .NET Framework cumulative
+  update AND restarting (IIS worker processes keep the old DLL loaded in
+  memory until then), which this toolkit does not install updates for.
 
 - **DNS audit and hardening.** `modules/Invoke-DnsHardening.ps1` — the
   module for the AD/DNS role specifically, since DNS is simultaneously a
