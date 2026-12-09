@@ -84,8 +84,19 @@ before you run it for real). Then discovery (read-only, so it's free, and
 makes everything after this faster). Then the Splunk forwarder if you're
 using one and Sysmon (low-risk, get logging running early — Splunk first,
 because its install password is passed on the msiexec command line and
-Sysmon would log that). Then the known-exploit audit and credential
-hardening. Then AD hardening and DNS hardening if you have AD access —
+Sysmon would log that). Then change the password on just the one admin
+account you're actually using (Admin console, a single targeted reset —
+not a batch rotation), and sweep the window's Accounts tab (**Admins
+only** filter + **Remove from group**) for every other account that
+shouldn't have admin and strip it — that sweep, not mass credential
+rotation, is the team's current primary defense for every account that
+isn't yours, since rotating many accounts costs real overhead (PCR
+submission per account, syncing the mail server by hand on a different
+OS) for less benefit than just removing the privilege a stolen credential
+would need. Full credential hardening (`Invoke-CredentialHardening.ps1`)
+stays available for when an inject specifically calls for it, just not as
+a default early step any more. Then the known-exploit audit. Then AD
+hardening and DNS hardening if you have AD access —
 both are domain-wide, one-time setup for the DC, not something you redo
 per host; read DNS hardening's own warning on `-DisableRecursion` before
 touching it. Then IIS/FTP audit and hardening, on whichever box has either

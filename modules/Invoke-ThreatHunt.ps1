@@ -265,6 +265,9 @@ function Invoke-HuntPass {
         WmiSubscriptions    = @()
         PowerShellProfiles  = @()
         StartupFolderItems  = @()
+        KeyCredentialStates = @()
+        DelegationStates    = @()
+        AdminSDHolderAces   = @()
     }
     # Where first-pass "here's everything, unverified" dumps land (see
     # Write-CcdcInitialBaseline) -- only ever written to on the pass that
@@ -315,6 +318,96 @@ function Invoke-HuntPass {
         if ($newUsersOutcome.Success) {
             foreach ($u in @($newUsersOutcome.Value)) {
                 Write-CcdcLog -Level WARN -Message "New domain account since last check: $u"
+            }
+        }
+
+        # -- Shadow Credentials: msDS-KeyCredentialLink (diffed) ---------
+        # A current, stealthy persistence/escalation technique that never
+        # touches group membership or passwords at all -- it attaches a
+        # certificate-based logon key to an account, which is then usable
+        # to request a TGT as that account. Nothing else in this module
+        # would ever notice it. Polled as a plain AD attribute each pass
+        # rather than via the 5136 directory-service-changes event,
+        # because that event needs an explicit SACL added to every object
+        # (off by default) to fire at all -- this works with nothing more
+        # than the read access every other AD check here already needs.
+        $shadowCredOutcome = Invoke-CcdcSafe -Target 'AD accounts' -Action 'check for Shadow Credentials (msDS-KeyCredentialLink)' -ScriptBlock {
+            $states = New-Object System.Collections.Generic.List[string]
+            foreach ($u in (Get-ADUser -Filter * -Properties 'msDS-KeyCredentialLink' -ErrorAction Stop)) {
+                $fp = Get-CcdcKeyCredentialFingerprint -SamAccountName $u.SamAccountName -KeyCredentialLink $u.'msDS-KeyCredentialLink'
+                if ($fp) { $states.Add($fp) }
+            }
+            foreach ($c in (Get-ADComputer -Filter * -Properties 'msDS-KeyCredentialLink' -ErrorAction Stop)) {
+                $fp = Get-CcdcKeyCredentialFingerprint -SamAccountName $c.SamAccountName -KeyCredentialLink $c.'msDS-KeyCredentialLink'
+                if ($fp) { $states.Add($fp) }
+            }
+            return $states
+        }
+        if ($shadowCredOutcome.Success) {
+            $current.KeyCredentialStates = @($shadowCredOutcome.Value)
+            if ($PreviousState) {
+                foreach ($e in (Get-CcdcNewItems -Previous $PreviousState.KeyCredentialStates -Current $current.KeyCredentialStates)) {
+                    Write-CcdcLog -Level ERROR -Message "Shadow Credentials changed or appeared on an account since last check: $e. This is a certificate-based logon key (msDS-KeyCredentialLink) that lets whoever added it log on as this account without ever touching its password -- it will not show up in any group membership or password check."
+                }
+            } else {
+                Write-CcdcInitialBaseline -Label 'accounts with a Shadow Credential (msDS-KeyCredentialLink) already set' -Items $current.KeyCredentialStates -BaselineDir $baselineDir -Level ERROR
+            }
+        }
+
+        # -- Delegation configuration: unconstrained / constrained / RBCD
+        # (diffed) -- Invoke-ExploitAudit.ps1 already audits all three, but
+        # only once, on demand. Diffing them here means a delegation grant
+        # set up mid-round (an ordinary user can hand themselves RBCD on a
+        # target via a throwaway computer account, per that module's own
+        # catalogue entry) gets caught the same pass it happens, not just
+        # whenever someone next thinks to re-run the audit.
+        $delegationOutcome = Invoke-CcdcSafe -Target 'AD accounts' -Action 'check for delegation configuration changes' -ScriptBlock {
+            $dcNames = @(Get-ADDomainController -Filter * -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+            $states = New-Object System.Collections.Generic.List[string]
+            foreach ($c in (Get-ADComputer -Filter * -Properties TrustedForDelegation, 'msDS-AllowedToDelegateTo', 'msDS-AllowedToActOnBehalfOfOtherIdentity' -ErrorAction Stop)) {
+                $unconstrained = [bool]($c.TrustedForDelegation) -and ($dcNames -notcontains $c.Name)
+                $rbcdRaw = if ($c.'msDS-AllowedToActOnBehalfOfOtherIdentity') { $c.'msDS-AllowedToActOnBehalfOfOtherIdentity'.ToString() } else { '' }
+                $s = Get-CcdcDelegationStateText -SamAccountName $c.SamAccountName -TrustedForDelegation $unconstrained -AllowedToDelegateTo $c.'msDS-AllowedToDelegateTo' -RbcdRawValue $rbcdRaw
+                if ($s) { $states.Add($s) }
+            }
+            foreach ($u in (Get-ADUser -Filter * -Properties 'msDS-AllowedToDelegateTo', 'msDS-AllowedToActOnBehalfOfOtherIdentity' -ErrorAction Stop)) {
+                $rbcdRaw = if ($u.'msDS-AllowedToActOnBehalfOfOtherIdentity') { $u.'msDS-AllowedToActOnBehalfOfOtherIdentity'.ToString() } else { '' }
+                $s = Get-CcdcDelegationStateText -SamAccountName $u.SamAccountName -TrustedForDelegation $false -AllowedToDelegateTo $u.'msDS-AllowedToDelegateTo' -RbcdRawValue $rbcdRaw
+                if ($s) { $states.Add($s) }
+            }
+            return $states
+        }
+        if ($delegationOutcome.Success) {
+            $current.DelegationStates = @($delegationOutcome.Value)
+            if ($PreviousState) {
+                foreach ($e in (Get-CcdcNewItems -Previous $PreviousState.DelegationStates -Current $current.DelegationStates)) {
+                    Write-CcdcLog -Level ERROR -Message "Delegation configuration changed since last check: $e. Unconstrained delegation, msDS-AllowedToDelegateTo (constrained) or msDS-AllowedToActOnBehalfOfOtherIdentity (resource-based) -- any of the three can let whoever controls this object impersonate someone else to it. See Invoke-ExploitAudit.ps1's own UNCONSTRAINED_DELEGATION/RBCD_CONFIGURED entries for what to do about it."
+                }
+            } else {
+                Write-CcdcInitialBaseline -Label 'objects with delegation already configured' -Items $current.DelegationStates -BaselineDir $baselineDir -Level ERROR
+            }
+        }
+
+        # -- AdminSDHolder ACL (diffed) -----------------------------------
+        # A classic, durable persistence technique: AdminSDHolder's own ACL
+        # gets re-applied to every protected group's members (Domain
+        # Admins included) roughly every 60 minutes by the SDProp process,
+        # so an attacker who adds themselves an ACE here gets it silently
+        # reapplied to privileged accounts even after the account that
+        # first carried it is cleaned up. One object to read each pass.
+        $sdHolderOutcome = Invoke-CcdcSafe -Target 'AdminSDHolder' -Action 'check its ACL for unexpected ACEs' -ScriptBlock {
+            $dn = (Get-ADDomain -ErrorAction Stop).DistinguishedName
+            $acl = Get-Acl -Path "AD:\CN=AdminSDHolder,CN=System,$dn" -ErrorAction Stop
+            @($acl.Access | ForEach-Object { "$($_.IdentityReference)|$($_.AccessControlType)|$($_.ActiveDirectoryRights)" } | Sort-Object -Unique)
+        }
+        if ($sdHolderOutcome.Success) {
+            $current.AdminSDHolderAces = @($sdHolderOutcome.Value)
+            if ($PreviousState) {
+                foreach ($e in (Get-CcdcNewItems -Previous $PreviousState.AdminSDHolderAces -Current $current.AdminSDHolderAces)) {
+                    Write-CcdcLog -Level ERROR -Message "AdminSDHolder's ACL gained an entry since last check: $e. This gets reapplied to every protected group's members roughly hourly -- treat this as a standing backdoor into Domain Admins until confirmed otherwise."
+                }
+            } else {
+                Write-CcdcInitialBaseline -Label 'AdminSDHolder ACL entries' -Items $current.AdminSDHolderAces -BaselineDir $baselineDir -Level ERROR
             }
         }
     } else {
@@ -908,6 +1001,54 @@ function Invoke-HuntPass {
         }
     } else {
         Write-CcdcLog -Level INFO -Message "Get-WinEvent not available — skipping Security log summary."
+    }
+
+    # -- Live Kerberoasting / AS-REP-roasting (NOT diffed, DC-only) ------
+    # Invoke-ExploitAudit.ps1 already audits WHICH accounts COULD be
+    # roasted (a Service Principal Name set, or pre-auth disabled) --
+    # that is a one-time susceptibility check, not a live one. This is
+    # the live half: did someone actually request a roastable ticket
+    # since the last pass. Reported every pass a real hit occurs,
+    # same as the C2-port/SSH/Defender checks above, not diffed --
+    # a repeat of the same account being roasted again is still worth
+    # seeing, not something to go quiet on after the first mention.
+    # 4768/4769 only ever generate on a domain controller (Microsoft's
+    # own docs for both: "Required Server Roles: Active Directory domain
+    # controller"), so this gates on actually being one, not just being
+    # domain-joined with RSAT the way the AD attribute checks above do.
+    if ((Test-CcdcDomainController) -and (Get-Command -Name Get-WinEvent -ErrorAction SilentlyContinue)) {
+        $roastOutcome = Invoke-CcdcSafe -Target 'Security log' -Action 'check for live Kerberoasting / AS-REP-roasting (4769/4768)' -ScriptBlock {
+            $localSince = $SinceUtc.ToLocalTime()
+            $tickets = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4769; StartTime = $localSince } -ErrorAction SilentlyContinue |
+                    ForEach-Object { ConvertFrom-CcdcKerberosServiceTicketEventXml -Xml $_.ToXml() -TimeCreated $_.TimeCreated })
+            $tgts = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4768; StartTime = $localSince } -ErrorAction SilentlyContinue |
+                    ForEach-Object { ConvertFrom-CcdcKerberosTgtEventXml -Xml $_.ToXml() -TimeCreated $_.TimeCreated })
+            [pscustomobject]@{ Tickets = $tickets; Tgts = $tgts }
+        }
+        if ($roastOutcome.Success) {
+            $tickets = @($roastOutcome.Value.Tickets)
+            $tgts = @($roastOutcome.Value.Tgts)
+
+            $weakTickets = @($tickets | Where-Object { $_.Success -and $_.IsWeakEncryption -and -not $_.IsComputerAccount })
+            foreach ($t in $weakTickets) {
+                Write-CcdcLog -Level WARN -Message "$($t.TimeCreated) $($t.Account) requested a weakly-encrypted ($($t.EncryptionType)) service ticket for '$($t.ServiceName)' -- crackable offline (event 4769). Normal if that account/service pair is expected; worth a look if it is not."
+            }
+            $burst = @(Get-CcdcKerberoastingBurst -Tickets $tickets -Threshold 3)
+            foreach ($b in $burst) {
+                Write-CcdcLog -Level ERROR -Message "$($b.Account) requested weakly-encrypted service tickets for $($b.ServiceCount) DIFFERENT services since last check ($($b.Services -join ', ')) -- one account asking for every SPN it can find is what a Kerberoasting tool does, not a normal workflow."
+            }
+
+            $noPreAuth = @($tgts | Where-Object { $_.Success -and $_.NoPreAuth -and $_.Account })
+            $distinctNoPreAuthAccounts = @($noPreAuth.Account | Sort-Object -Unique)
+            foreach ($acct in $distinctNoPreAuthAccounts) {
+                Write-CcdcLog -Level WARN -Message "$acct was issued a Kerberos TGT with NO pre-authentication (event 4768, PreAuthType 0) -- AS-REP-roastable. Expected only for an account you already know has 'Do not require Kerberos preauthentication' set; worth a look if this one is new to you."
+            }
+            if ($distinctNoPreAuthAccounts.Count -ge 3) {
+                Write-CcdcLog -Level ERROR -Message "$($distinctNoPreAuthAccounts.Count) DIFFERENT accounts were issued no-pre-auth TGTs since last check ($($distinctNoPreAuthAccounts -join ', ')) -- a sweep across many accounts at once is what an AS-REP-roasting tool does (it needs no credentials at all to try), not normal login traffic."
+            }
+        }
+    } else {
+        Write-CcdcLog -Level INFO -Message "Not a domain controller, or Get-WinEvent not available — skipping live Kerberoasting/AS-REP-roasting detection (4768/4769 only ever generate on a DC)."
     }
 
     return $current

@@ -66,49 +66,85 @@ those under time pressure. Print it or keep it open in a second window.
    **[6] Install/update Sysmon** — get logging running early, before
    anything risky. Splunk first on purpose: its install password is passed
    on msiexec's command line, and Sysmon would log that.
-7. **[3] Run credential hardening** (after previewing with **[2]**). The
-   menu shows the host/domain it's about to change first — read it. If
-   `ProtectedAccounts` is empty it stops and asks you to type `NONE`;
-   that's the safeguard working, so fix the list unless you're sure.
-8. **[19] Known-exploit audit**, then **[20]** to close the safe gaps.
+7. **Change the password on the ONE account you're actually using, right
+   away.** Not a batch rotation — Admin console (**[10]**) > Accounts >
+   AD/local user > **Reset AD user password** (or **Reset local user
+   password**) on just your own admin account. This is the single
+   credential that actually matters for a takeover, it's a one-account
+   action with none of a batch rotation's PCR/mail-sync overhead (see
+   step 9), and it's worth doing before anything else touches
+   credentials at all.
+8. **Sweep for and remove admin rights from every account except the
+   one(s) you're actually using.** Window (**W**) > Accounts tab >
+   check **Admins only** to see exactly who currently holds Administrators/
+   Domain Admins/Enterprise Admins/Schema Admins, then **Remove from
+   group** on anything that isn't you. Current guidance (per coach): if a
+   scored service's account genuinely needs admin to run, you'll be told
+   that specifically — the default assumption is that it doesn't, so this
+   sweep is meant to be broad, not something you individually justify
+   account-by-account. Still worth actually reading the filtered list once
+   before removing in bulk, not just skipping straight past it — a name
+   that's obviously a real service tied to a scored service is worth a
+   second look even under that assumption. This is now the primary defense
+   for every account that isn't yours — not full credential rotation (step 9).
+9. **[19] Known-exploit audit**, then **[20]** to close the safe gaps.
    Read-only first pass, same pattern as everything else here. `-Fix`
    (menu **[20]**) only applies what the catalogue marks safe; a handful of
    riskier ones (LDAP signing, LSA protection, delegation) need a deliberate
    `-IncludeRiskyFixes` run from a console, not the menu's default path —
    read the Risk line for each before doing that.
-9. **[14] AD hardening & audit**, if you have AD access — do this once,
-   early, since it's domain-wide setup, not a per-host thing you redo.
-10. **[21] DNS audit**, then **[22] DNS hardening**, on the AD/DNS box.
+10. **[14] AD hardening & audit**, if you have AD access — do this once,
+    early, since it's domain-wide setup, not a per-host thing you redo.
+11. **[21] DNS audit**, then **[22] DNS hardening**, on the AD/DNS box.
     Read-only first; the three bundled changes
     (`-SecureZoneTransfers -SecureDynamicUpdates -HardenCache`) are safe on
     a normal domain controller. **Do not pass `-DisableRecursion`** unless
     you are certain nothing in the topology resolves external names through
     this server — see the module's own warning, and `docs/DNS-FIELD-GUIDE.md`
     if DNS still feels unfamiliar.
-11. **[15] IIS/FTP audit**, on the web server and the FTP server. Read-only,
+12. **[15] IIS/FTP audit**, on the web server and the FTP server. Read-only,
    so it costs nothing. Two things to act on: the answer-file lines it prints
    (especially `Port_FTPPassive` — put it in `config\answers.local.psd1` and
    re-run the firewall baseline, or scored FTP transfers will hang), and any
    file it flags under a web root. Then **[16]** to apply the hardening.
    Capture evidence BEFORE deleting anything it finds.
-12. **[17] Capture a config baseline**, now that the hardening pass above is
+13. **[17] Capture a config baseline**, now that the hardening pass above is
     actually done. This is what gives **[18] Verify** something real to
     compare against later instead of a moving target — do this LAST of the
     hardening steps, not first. On the AD/DNS/DHCP box this also captures
     DHCP scope/option/authorized-server state (same high-stakes tier as DNS
     zone files) and the threat hunt diffs DHCP reservations and GPO links
     pass-to-pass, same as DNS records.
-13. **[9] Start threat-hunt watching**, in its own window, running
+14. **[9] Start threat-hunt watching**, in its own window, running
    continuously (`.\modules\Invoke-ThreatHunt.ps1 -Continuous` called
    directly, not through the menu). Its first pass is NOT a clean-slate
    guarantee — read that first pass's output once, it may be showing you
-   something already there.
-14. **[12] Network recon** — pre-competition practice only, never during
+   something already there. **[24] Start logon watching** the same way
+   (`.\modules\Invoke-LogonWatch.ps1 -Continuous`), in a second window —
+   it's the detail threat-hunt's own logon summary deliberately doesn't
+   give: who logged on or failed to, by name, from where, and why a
+   failure happened, which is exactly what an incident report needs.
+15. **[12] Network recon** — pre-competition practice only, never during
     a live round (it's loud and slow, and looks like exactly the traffic
     you're supposed to be hunting for).
 
 ## During the round
 
+- **[3] Run credential hardening** (after previewing with **[2]**) is kept
+  available, deliberately NOT run as a default early step any more — the
+  team's current call is that a full batch rotation across many/most
+  accounts costs more than it buys: every rotated account that a scored
+  check logs into also has to get its new password submitted through
+  Quotient's PCR tab correctly or that check starts failing on a wrong
+  password, and syncing a rotated password to the mail server specifically
+  means doing it again by hand on a completely different OS with no AD
+  trust (`modules\Sync-MailPasswords.ps1`, if that's ever actually needed).
+  The one account that matters most (yours) is handled in step 7 above as
+  a single targeted action, which has none of this overhead. Reach for the
+  full module if a specific inject calls for it, or late in the round once
+  the shape of things is clearer — not as a first-day default. If
+  `ProtectedAccounts` is empty it stops and asks you to type `NONE`;
+  that's the safeguard working, so fix the list unless you're sure.
 - **[10] Admin console** (or the **W** window's tabs) for anything an
   inject asks for that isn't automatic — accounts, DNS, DHCP, Group
   Policy, services, scheduled tasks, firewall rules. Read the warning

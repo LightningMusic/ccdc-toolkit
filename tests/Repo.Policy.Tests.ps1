@@ -180,6 +180,12 @@ Describe 'nothing environment-specific or fingerprintable in a public repo' {
                     # together when a newer release ships.
                     if ($m.Value -match '^(10\.10\.10\.\d{1,3}|172\.20\.240\.\d{1,3}|172\.17\.0\.\d{1,3}|172\.16\.0\.\d{1,3}|127\.0\.0\.1|0\.0\.0\.0|10\.6\.1\.1)$') { continue }
                     if ($f.Name -eq 'Invoke-FirewallBaseline.ps1' -and $line -match '\\d\{1,3\}') { continue }
+                    # Invoke-ExploitAudit.ps1's ADCS ESC1 check names the Client
+                    # Authentication (1.3.6.1.5.5.7.3.2) and Any Purpose
+                    # (2.5.29.37.0) EKU OIDs; the \b...\b regex above matches
+                    # 4-part runs anywhere inside those longer dotted numbers,
+                    # not an IPv4 literal.
+                    if ($f.Name -eq 'Invoke-ExploitAudit.ps1' -and $line -match "1\.3\.6\.1\.5\.5\.7\.3\.2.*2\.5\.29\.37\.0") { continue }
                     $bad += "$(Get-RelativeName $f):$n $($m.Value)"
                 }
             }
@@ -371,5 +377,20 @@ Describe 'structure' {
         $missing = @($names | Where-Object { $exported -notcontains $_ })
         ($missing -join ', ') | Should Be ''
         $names.Count | Should BeGreaterThan 30
+    }
+    It 'every exposure catalogue entry has a matching check, and a fix whenever SafeFix is true (an Id typo here fails silently -- SafeFix=true with no Fixes entry means -Fix neither applies it nor reports it as skipped, it just vanishes)' {
+        $catalog = Import-PowerShellDataFile (Join-Path $script:RepoRoot 'configs\exploits\windows-exposures.psd1')
+        $src = [System.IO.File]::ReadAllText((Join-Path $script:RepoRoot 'modules\Invoke-ExploitAudit.ps1'))
+        $checksAt = $src.IndexOf('$script:Checks = @{')
+        $fixesAt = $src.IndexOf('$script:Fixes = @{')
+        ($checksAt -ge 0 -and $fixesAt -gt $checksAt) | Should Be $true
+        $checksBlock = $src.Substring($checksAt, $fixesAt - $checksAt)
+        $fixesBlock = $src.Substring($fixesAt)
+        $checkIds = @([regex]::Matches($checksBlock, "(?m)^\s*'([A-Za-z0-9_]+)'\s*=\s*\{") | ForEach-Object { $_.Groups[1].Value })
+        $fixIds = @([regex]::Matches($fixesBlock, "(?m)^\s*'([A-Za-z0-9_]+)'\s*=\s*\{") | ForEach-Object { $_.Groups[1].Value })
+        $missingChecks = @($catalog.Exposures | Where-Object { $checkIds -notcontains $_.Id } | ForEach-Object { $_.Id })
+        $missingFixes = @($catalog.Exposures | Where-Object { $_.SafeFix -and ($fixIds -notcontains $_.Id) } | ForEach-Object { $_.Id })
+        ($missingChecks -join ', ') | Should Be ''
+        ($missingFixes -join ', ') | Should Be ''
     }
 }

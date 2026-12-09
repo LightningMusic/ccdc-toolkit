@@ -387,6 +387,377 @@ function Test-CcdcSuspiciousPath {
 }
 
 # ---------------------------------------------------------------------------
+# Logon-event helpers (Invoke-LogonWatch.ps1) -- who's logging in, from
+# where, and (for a failure) why. Logon-type numbers and Status/SubStatus
+# code meanings are taken directly from Microsoft's own 4624/4625 schema
+# docs (learn.microsoft.com/windows/security/threat-protection/auditing/
+# event-4624 and event-4625), not from memory, since a wrong mapping here
+# would silently show the wrong meaning for a real logon.
+# ---------------------------------------------------------------------------
+
+function Get-CcdcLogonTypeName {
+    <#
+    .SYNOPSIS
+        Translates a numeric Windows Logon Type (the LogonType field on
+        both 4624 and 4625) into the name Microsoft's own docs use for it.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][int]$LogonType)
+    switch ($LogonType) {
+        0  { 'System' }
+        2  { 'Interactive' }
+        3  { 'Network' }
+        4  { 'Batch' }
+        5  { 'Service' }
+        7  { 'Unlock' }
+        8  { 'NetworkCleartext' }
+        9  { 'NewCredentials' }
+        10 { 'RemoteInteractive (RDP)' }
+        11 { 'CachedInteractive' }
+        12 { 'CachedRemoteInteractive' }
+        13 { 'CachedUnlock' }
+        default { "Unknown ($LogonType)" }
+    }
+}
+
+function Test-CcdcInteractiveLogonType {
+    <#
+    .SYNOPSIS
+        Is this logon type one an actual person caused (sitting at the
+        console, RDP'd in, or unlocking a session) as opposed to a
+        machine-to-machine one (Network/Service/Batch)? Used to default
+        the "who's doing stuff" view to human activity instead of being
+        flooded by routine background authentication.
+    #>
+    [CmdletBinding()]
+    param([int]$LogonType)
+    return $LogonType -in 2, 7, 10, 11, 12, 13
+}
+
+function Get-CcdcLogonFailureReason {
+    <#
+    .SYNOPSIS
+        Translates a 4625 Status/SubStatus NTSTATUS code into the plain-
+        English reason Microsoft's own security-monitoring guidance gives
+        for it. Returns the code itself, labelled unknown, for anything
+        not in this (deliberately non-exhaustive) table -- never guesses.
+    #>
+    [CmdletBinding()]
+    param([string]$StatusCode)
+    if (-not $StatusCode) { return 'Unknown (no status code given)' }
+    switch ($StatusCode.Trim().ToUpperInvariant()) {
+        '0XC000005E' { 'No logon servers available to service the request (usually an availability/infrastructure issue, not an attack)' }
+        '0XC0000064' { 'Username does not exist (possible account-enumeration attempt, especially several of these in a row)' }
+        '0XC000006A' { 'Bad password for a real account' }
+        '0XC000006D' { 'Bad username or authentication information' }
+        '0XC000006F' { 'Logon outside authorized hours' }
+        '0XC0000070' { 'Logon from an unauthorized workstation' }
+        '0XC0000072' { 'Account is disabled' }
+        '0XC000015B' { 'Account is not granted this logon type (right) on this machine' }
+        '0XC0000192' { 'Netlogon service was not started (availability issue, not an attack)' }
+        '0XC0000193' { 'Account has expired' }
+        '0XC0000234' { 'Account is currently locked out' }
+        '0XC0000413' { 'Blocked by an authentication policy silo/firewall -- this account is not allowed to authenticate to this machine' }
+        default { "Unknown status code ($StatusCode)" }
+    }
+}
+
+function ConvertFrom-CcdcLogonEventXml {
+    <#
+    .SYNOPSIS
+        Normalizes one 4624 or 4625 event's XML (exactly what
+        [EventLogRecord]::ToXml() returns) into a plain object, reading
+        every field BY NAME from <Data Name="..."> rather than by a
+        remembered .Properties[] index -- the field order has changed
+        between event versions before (see event-4624's own version
+        history), so a positional read is one Windows update away from
+        silently reading the wrong field.
+
+    .PARAMETER Xml
+        The event's XML text, e.g. $event.ToXml() on a Get-WinEvent result.
+
+    .PARAMETER TimeCreated
+        The event's own timestamp (Get-WinEvent exposes this as a
+        separate, already-parsed property; passed in rather than
+        re-parsed from the XML's TimeCreated/@SystemTime attribute).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Xml,
+        [datetime]$TimeCreated
+    )
+    [xml]$doc = $Xml
+    $data = @{}
+    foreach ($node in $doc.Event.EventData.Data) {
+        if ($node.Name) { $data[$node.Name] = $node.'#text' }
+    }
+    $eventId = [int]$doc.Event.System.EventID
+    $logonType = 0
+    if ($data.ContainsKey('LogonType') -and $data.LogonType) { $logonType = [int]$data.LogonType }
+
+    $result = [pscustomobject]@{
+        TimeCreated      = $TimeCreated
+        EventId          = $eventId
+        Result           = if ($eventId -eq 4625) { 'Failure' } else { 'Success' }
+        TargetUserName   = $data.TargetUserName
+        TargetDomainName = $data.TargetDomainName
+        LogonType        = $logonType
+        LogonTypeName    = Get-CcdcLogonTypeName -LogonType $logonType
+        WorkstationName  = $data.WorkstationName
+        IpAddress        = $data.IpAddress
+        IpPort           = $data.IpPort
+        FailureReason    = $null
+    }
+    if ($eventId -eq 4625) {
+        $code = if ($data.SubStatus -and $data.SubStatus -ne '0x0') { $data.SubStatus } else { $data.Status }
+        $result.FailureReason = Get-CcdcLogonFailureReason -StatusCode $code
+    }
+    return $result
+}
+
+function ConvertFrom-CcdcKerberosServiceTicketEventXml {
+    <#
+    .SYNOPSIS
+        Normalizes one 4769 (Kerberos service ticket requested) event's
+        XML into a plain object, reading fields by NAME -- same reasoning
+        as ConvertFrom-CcdcLogonEventXml: Microsoft has already changed
+        this event's own field layout once (the January 2025 cumulative
+        update added a dozen fields), so a positional read is not safe
+        here either. A weak-encryption (RC4/DES) ticket for a real
+        service account -- not a computer account, which legitimately
+        uses RC4 for unrelated reasons -- is the Kerberoasting signal.
+
+    .PARAMETER Xml
+        The event's XML text ($event.ToXml()).
+
+    .PARAMETER TimeCreated
+        The event's own timestamp, passed in rather than re-parsed.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Xml,
+        [datetime]$TimeCreated
+    )
+    [xml]$doc = $Xml
+    $data = @{}
+    foreach ($node in $doc.Event.EventData.Data) {
+        if ($node.Name) { $data[$node.Name] = $node.'#text' }
+    }
+    $account = $data.TargetUserName
+    if ($account -match '^(?<name>[^@]+)@') { $account = $Matches.name }
+    $svc = $data.ServiceName
+    $encType = $data.TicketEncryptionType
+    $isWeak = [bool]($encType -and ($encType.Trim().ToUpperInvariant() -in '0X17', '0X18', '0X1', '0X3'))
+    return [pscustomobject]@{
+        TimeCreated       = $TimeCreated
+        Account           = $account
+        ServiceName       = $svc
+        IsComputerAccount = [bool]($svc -and $svc.EndsWith('$'))
+        EncryptionType    = $encType
+        IsWeakEncryption  = $isWeak
+        Success           = ($data.Status -eq '0x0')
+        Status            = $data.Status
+        IpAddress         = $data.IpAddress
+    }
+}
+
+function Test-CcdcForgedTicketStatus {
+    <#
+    .SYNOPSIS
+        Is this 4769 Status the classic forged-ticket tell? 0x1F
+        (KRB_AP_ERR_BAD_INTEGRITY, confirmed against Microsoft's own 4769
+        monitoring guidance) means the KDC decrypted the presented ticket
+        with a DIFFERENT key than the one it was built with -- exactly
+        what happens when a Golden or Silver Ticket is forged with a
+        stolen krbtgt or service key and the real key has since changed,
+        or never matched in the first place. Rare enough from ordinary
+        noise to be worth a specific look when that kind of incident is
+        suspected; not meant as a routine always-on check.
+
+    .PARAMETER Status
+        The event's own Status field text (e.g. "0x1f").
+    #>
+    [CmdletBinding()]
+    param([string]$Status)
+    return [bool]($Status -and $Status.Trim().ToUpperInvariant() -eq '0X1F')
+}
+
+function ConvertFrom-CcdcKerberosTgtEventXml {
+    <#
+    .SYNOPSIS
+        Normalizes one 4768 (Kerberos TGT requested) event's XML into a
+        plain object, same field-by-name reasoning as the 4769 sibling.
+        PreAuthType 0 means the ticket was issued with NO
+        pre-authentication at all -- the AS-REP-roasting signal (either
+        a known account with "Do not require Kerberos preauthentication"
+        set, or -- worth a second look -- one that is not supposed to be).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Xml,
+        [datetime]$TimeCreated
+    )
+    [xml]$doc = $Xml
+    $data = @{}
+    foreach ($node in $doc.Event.EventData.Data) {
+        if ($node.Name) { $data[$node.Name] = $node.'#text' }
+    }
+    return [pscustomobject]@{
+        TimeCreated = $TimeCreated
+        Account     = $data.TargetUserName
+        PreAuthType = $data.PreAuthType
+        NoPreAuth   = ($data.PreAuthType -eq '0')
+        Success     = ($data.Status -eq '0x0')
+        IpAddress   = $data.IpAddress
+    }
+}
+
+function Get-CcdcKerberoastingBurst {
+    <#
+    .SYNOPSIS
+        Flags an account that requested weakly-encrypted service tickets
+        for several DIFFERENT services in one pass -- a normal account
+        asks for the one or two service tickets it actually needs; a
+        Kerberoasting tool asks for every SPN it can find, one right
+        after another. Takes the already-parsed 4769 objects
+        (ConvertFrom-CcdcKerberosServiceTicketEventXml) and does its own
+        filtering to the roastable subset (successful, weak encryption,
+        not a computer account), so callers do not have to repeat it.
+
+    .PARAMETER Threshold
+        How many DISTINCT services requested by the same account, in one
+        pass, counts as a burst. Default 3.
+    #>
+    [CmdletBinding()]
+    param(
+        [object[]]$Tickets,
+        [int]$Threshold = 3
+    )
+    $roastable = @($Tickets | Where-Object { $_.Success -and $_.IsWeakEncryption -and -not $_.IsComputerAccount -and $_.Account })
+    $hits = New-Object System.Collections.Generic.List[object]
+    foreach ($g in ($roastable | Group-Object -Property Account)) {
+        $distinctServices = @($g.Group.ServiceName | Sort-Object -Unique)
+        if ($distinctServices.Count -ge $Threshold) {
+            $hits.Add([pscustomobject]@{ Account = $g.Name; ServiceCount = $distinctServices.Count; Services = $distinctServices })
+        }
+    }
+    return $hits.ToArray()
+}
+
+function Get-CcdcShortHash {
+    <#
+    .SYNOPSIS
+        A short, comparable fingerprint for an arbitrary string -- the
+        first 16 hex characters of its SHA-256, same truncation
+        Invoke-ThreatHunt.ps1 already uses for PowerShell profile hashes.
+        Not for anything security-sensitive, only for noticing "this
+        changed" without printing a whole certificate/key blob to the
+        console.
+    #>
+    [CmdletBinding()]
+    param([string]$Text)
+    if (-not $Text) { return 'none' }
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
+    $hashBytes = [System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)
+    return -join ($hashBytes[0..7] | ForEach-Object { $_.ToString('x2') })
+}
+
+function Get-CcdcKeyCredentialFingerprint {
+    <#
+    .SYNOPSIS
+        One comparable string for an account's msDS-KeyCredentialLink
+        state (Shadow Credentials) -- a count plus a short hash of the
+        sorted raw values, so Get-CcdcNewItems flags BOTH a brand-new key
+        credential appearing on an account AND an existing one being
+        swapped for a different one, not just a change in count. Returns
+        $null for an account with none at all, so a clean account
+        contributes nothing to the diffed list (same convention as
+        Get-CcdcDelegationStateText).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$SamAccountName,
+        [string[]]$KeyCredentialLink
+    )
+    $values = @($KeyCredentialLink | Where-Object { $_ }) | Sort-Object
+    if ($values.Count -eq 0) { return $null }
+    $hash = Get-CcdcShortHash -Text ($values -join '|')
+    return "$SamAccountName|count:$($values.Count)|sha:$hash"
+}
+
+function Get-CcdcDelegationStateText {
+    <#
+    .SYNOPSIS
+        One comparable string for an object's Kerberos delegation
+        configuration (unconstrained / constrained / resource-based), so
+        a change to any of the three shows up as "new" to
+        Get-CcdcNewItems the same way everything else in the threat hunt
+        is diffed, instead of only being caught by Invoke-ExploitAudit's
+        one-time static audit. Returns $null for an object with no
+        delegation configured at all, so a clean object contributes
+        nothing to the diffed list.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$SamAccountName,
+        [bool]$TrustedForDelegation,
+        [string[]]$AllowedToDelegateTo,
+        [string]$RbcdRawValue
+    )
+    $constrained = @($AllowedToDelegateTo | Where-Object { $_ }) | Sort-Object
+    $hasRbcd = [bool]$RbcdRawValue
+    if (-not $TrustedForDelegation -and $constrained.Count -eq 0 -and -not $hasRbcd) { return $null }
+    $rbcdNote = if ($hasRbcd) { Get-CcdcShortHash -Text $RbcdRawValue } else { 'none' }
+    return "$SamAccountName|unconstrained:$TrustedForDelegation|constrained:$($constrained -join ',')|rbcd:$rbcdNote"
+}
+
+function ConvertFrom-CcdcQuserText {
+    <#
+    .SYNOPSIS
+        Parses `quser`/`query user`'s fixed-column text output (there is
+        no structured cmdlet for this in Windows PowerShell 5.1) into
+        plain objects -- same spirit as this file's existing `net
+        localgroup` parser.
+
+    .DESCRIPTION
+        One quirk this specifically handles: a disconnected session has no
+        SESSIONNAME at all, which shifts every column after it one field to
+        the left compared to an active session's line. Tried as "with a
+        session name" first, falls back to "without one".
+    #>
+    [CmdletBinding()]
+    param([string[]]$Lines)
+    $results = New-Object System.Collections.Generic.List[object]
+    foreach ($raw in @($Lines)) {
+        if (-not $raw) { continue }
+        $isCurrent = $raw.StartsWith('>')
+        $line = $raw.TrimStart('>').Trim()
+        if (-not $line -or $line -match '^USERNAME\s') { continue }
+        if ($line -notmatch '^(?<User>\S+)\s+(?<Rest>.+)$') { continue }
+        $user = $Matches.User
+        $rest = $Matches.Rest
+        $session = ''
+        if ($rest -match '^(?<Session>\S+)\s+(?<Id>\d+)\s+(?<State>Active|Disc)\s+(?<Idle>\S+)\s+(?<LogonTime>.+?)\s*$') {
+            $session = $Matches.Session
+        } elseif ($rest -match '^(?<Id>\d+)\s+(?<State>Active|Disc)\s+(?<Idle>\S+)\s+(?<LogonTime>.+?)\s*$') {
+            $session = ''
+        } else {
+            continue
+        }
+        $results.Add([pscustomobject]@{
+            Username         = $user
+            SessionName      = $session
+            Id               = [int]$Matches.Id
+            State            = $Matches.State
+            IdleTime         = $Matches.Idle
+            LogonTime        = $Matches.LogonTime
+            IsCurrentSession = $isCurrent
+        })
+    }
+    return $results.ToArray()
+}
+
+# ---------------------------------------------------------------------------
 # IIS / FTP helpers
 # ---------------------------------------------------------------------------
 

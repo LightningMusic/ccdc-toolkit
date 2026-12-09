@@ -735,6 +735,30 @@ function Protect-CcdcSensitiveFolder {
     }
 }
 
+function Test-CcdcDomainController {
+    <#
+    .SYNOPSIS
+        Is this box specifically a domain controller (not just domain-
+        joined)? Needed anywhere a check only makes sense run ON a DC --
+        e.g. 4768/4769 Kerberos ticket events only ever generate there,
+        per Microsoft's own event docs ("Required Server Roles: Active
+        Directory domain controller"), unlike an AD query (Get-ADUser and
+        friends), which works from any domain-joined box with RSAT.
+
+        Pulled out of Get-CcdcAdministratorsMember's own inline DC check
+        so a second caller doesn't have to copy-paste it.
+    #>
+    [CmdletBinding()]
+    param()
+    try {
+        # DomainRole 4 = backup DC, 5 = primary DC.
+        $role = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).DomainRole
+        return ($role -eq 4 -or $role -eq 5)
+    } catch {
+        return [bool](Get-Service -Name NTDS -ErrorAction SilentlyContinue)
+    }
+}
+
 function Get-CcdcAdministratorsMember {
     <#
     .SYNOPSIS
@@ -767,14 +791,7 @@ function Get-CcdcAdministratorsMember {
     [CmdletBinding()]
     param()
 
-    $isDc = $false
-    try {
-        # DomainRole 4 = backup DC, 5 = primary DC.
-        $role = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).DomainRole
-        $isDc = ($role -eq 4 -or $role -eq 5)
-    } catch {
-        $isDc = [bool](Get-Service -Name NTDS -ErrorAction SilentlyContinue)
-    }
+    $isDc = Test-CcdcDomainController
 
     if ($isDc -and (Get-Command -Name Get-ADGroupMember -ErrorAction SilentlyContinue)) {
         try {
@@ -924,4 +941,9 @@ Export-ModuleMember -Function `
     Select-CcdcCredentialTarget, `
     Get-CcdcLmCompatibilityVerdict, Get-CcdcMachineAccountQuotaVerdict, `
     Get-CcdcExposureSummary, Get-CcdcDnsZoneTransferVerdict, `
-    Get-CcdcDnsDynamicUpdateVerdict, Get-CcdcSuspiciousDnsRecordFlag, Get-CcdcDnsRecordDataText
+    Get-CcdcDnsDynamicUpdateVerdict, Get-CcdcSuspiciousDnsRecordFlag, Get-CcdcDnsRecordDataText, `
+    Get-CcdcLogonTypeName, Test-CcdcInteractiveLogonType, Get-CcdcLogonFailureReason, `
+    ConvertFrom-CcdcLogonEventXml, ConvertFrom-CcdcQuserText, Test-CcdcDomainController, `
+    ConvertFrom-CcdcKerberosServiceTicketEventXml, ConvertFrom-CcdcKerberosTgtEventXml, `
+    Get-CcdcKerberoastingBurst, Get-CcdcShortHash, Get-CcdcKeyCredentialFingerprint, Get-CcdcDelegationStateText, `
+    Test-CcdcForgedTicketStatus

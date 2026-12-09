@@ -59,6 +59,7 @@ function Show-Menu {
     Write-Host "  [21] DNS audit                         (read-only -- zone transfers, dynamic updates, odd records)"
     Write-Host "  [22] DNS hardening                     (refuses zone transfers, secures updates, hardens the cache)"
     Write-Host "  [23] Collect evidence                  (read-only -- event logs, a TCP snapshot, Splunk forwarder's own logs)"
+    Write-Host "  [24] Watch logons                      (read-only -- who's on now, plus 4624/4625 events by name)"
     Write-Host ""
     Write-Host "  [W] Open the toolkit WINDOW            (health dashboard, scored services, accounts, services)" -ForegroundColor Cyan
     Write-Host "  [Q] Quit"
@@ -235,6 +236,9 @@ if ((Test-Path $answersTemplate) -and -not (Test-Path $answersLocal)) {
         }
         '23' {
             Invoke-MenuAction { & (Join-Path $modulesPath 'Invoke-EvidenceCollection.ps1') }
+        }
+        '24' {
+            Invoke-MenuAction { & (Join-Path $modulesPath 'Invoke-LogonWatch.ps1') }
         }
         'W' {
             # Its own process on purpose: the window runs its own message loop,

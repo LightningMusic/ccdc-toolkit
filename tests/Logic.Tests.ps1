@@ -192,6 +192,217 @@ Describe 'threat-hunt helpers' {
     }
 }
 
+Describe 'logon-event helpers (Invoke-LogonWatch.ps1)' {
+    BeforeAll { Import-Module (Join-Path $script:RepoRoot 'modules\Common.psm1') -Force }
+
+    It 'Get-CcdcLogonTypeName names the common logon types, and labels anything else as unknown' {
+        Get-CcdcLogonTypeName -LogonType 2 | Should Be 'Interactive'
+        Get-CcdcLogonTypeName -LogonType 3 | Should Be 'Network'
+        Get-CcdcLogonTypeName -LogonType 10 | Should Be 'RemoteInteractive (RDP)'
+        Get-CcdcLogonTypeName -LogonType 5 | Should Be 'Service'
+        Get-CcdcLogonTypeName -LogonType 999 | Should Be 'Unknown (999)'
+    }
+    It 'Test-CcdcInteractiveLogonType is true for a person at a console/RDP session, false for machine-to-machine' {
+        (Test-CcdcInteractiveLogonType -LogonType 2) | Should Be $true
+        (Test-CcdcInteractiveLogonType -LogonType 10) | Should Be $true
+        (Test-CcdcInteractiveLogonType -LogonType 11) | Should Be $true
+        (Test-CcdcInteractiveLogonType -LogonType 3) | Should Be $false
+        (Test-CcdcInteractiveLogonType -LogonType 5) | Should Be $false
+        (Test-CcdcInteractiveLogonType -LogonType 4) | Should Be $false
+    }
+    It 'Get-CcdcLogonFailureReason decodes the common NTSTATUS codes from Microsoft''s own 4625 monitoring guidance' {
+        Get-CcdcLogonFailureReason -StatusCode '0xC000006A' | Should Be 'Bad password for a real account'
+        Get-CcdcLogonFailureReason -StatusCode '0xC0000064' | Should Match 'Username does not exist'
+        Get-CcdcLogonFailureReason -StatusCode '0xC0000234' | Should Be 'Account is currently locked out'
+        Get-CcdcLogonFailureReason -StatusCode '0xC0000072' | Should Be 'Account is disabled'
+    }
+    It 'Get-CcdcLogonFailureReason is case-insensitive and never guesses at a code it does not know' {
+        Get-CcdcLogonFailureReason -StatusCode '0xc000006a' | Should Be 'Bad password for a real account'
+        Get-CcdcLogonFailureReason -StatusCode '0xDEADBEEF' | Should Match 'Unknown status code'
+        Get-CcdcLogonFailureReason -StatusCode '' | Should Match 'Unknown'
+        Get-CcdcLogonFailureReason -StatusCode $null | Should Match 'Unknown'
+    }
+
+    $script:Event4624Xml = @'
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Microsoft-Windows-Security-Auditing"/><EventID>4624</EventID><Channel>Security</Channel></System><EventData><Data Name="SubjectUserSid">S-1-5-18</Data><Data Name="SubjectUserName">DC01$</Data><Data Name="SubjectDomainName">CONTOSO</Data><Data Name="TargetUserSid">S-1-5-21-1-2-3-500</Data><Data Name="TargetUserName">alice</Data><Data Name="TargetDomainName">CONTOSO</Data><Data Name="LogonType">10</Data><Data Name="WorkstationName">KALI-BOX</Data><Data Name="IpAddress">172.16.0.50</Data><Data Name="IpPort">51820</Data></EventData></Event>
+'@
+    $script:Event4625Xml = @'
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Microsoft-Windows-Security-Auditing"/><EventID>4625</EventID><Channel>Security</Channel></System><EventData><Data Name="SubjectUserSid">S-1-5-18</Data><Data Name="SubjectUserName">DC01$</Data><Data Name="SubjectDomainName">CONTOSO</Data><Data Name="TargetUserSid">S-1-0-0</Data><Data Name="TargetUserName">Auditor</Data><Data Name="TargetDomainName">CONTOSO</Data><Data Name="Status">0xc000006d</Data><Data Name="FailureReason">%%2313</Data><Data Name="SubStatus">0xc000006a</Data><Data Name="LogonType">3</Data><Data Name="WorkstationName">KALI-BOX</Data><Data Name="IpAddress">172.16.0.50</Data><Data Name="IpPort">0</Data></EventData></Event>
+'@
+
+    It 'ConvertFrom-CcdcLogonEventXml reads a 4624 success by field NAME, not position, and names the logon type' {
+        $r = ConvertFrom-CcdcLogonEventXml -Xml $script:Event4624Xml -TimeCreated ([datetime]'2026-11-18 14:00:00')
+        $r.EventId | Should Be 4624
+        $r.Result | Should Be 'Success'
+        $r.TargetUserName | Should Be 'alice'
+        $r.TargetDomainName | Should Be 'CONTOSO'
+        $r.LogonType | Should Be 10
+        $r.LogonTypeName | Should Be 'RemoteInteractive (RDP)'
+        $r.WorkstationName | Should Be 'KALI-BOX'
+        $r.IpAddress | Should Be '172.16.0.50'
+        $r.FailureReason | Should Be $null
+    }
+    It 'ConvertFrom-CcdcLogonEventXml reads a 4625 failure and prefers SubStatus over Status for the reason, when SubStatus is non-zero' {
+        $r = ConvertFrom-CcdcLogonEventXml -Xml $script:Event4625Xml -TimeCreated ([datetime]'2026-11-18 14:05:00')
+        $r.EventId | Should Be 4625
+        $r.Result | Should Be 'Failure'
+        $r.TargetUserName | Should Be 'Auditor'
+        $r.LogonType | Should Be 3
+        $r.LogonTypeName | Should Be 'Network'
+        $r.FailureReason | Should Be 'Bad password for a real account'
+    }
+    It 'ConvertFrom-CcdcLogonEventXml falls back to Status when SubStatus is 0x0' {
+        $xmlZeroSub = $script:Event4625Xml -replace '0xc000006a', '0x0' -replace '0xc000006d', '0xc0000234'
+        $r = ConvertFrom-CcdcLogonEventXml -Xml $xmlZeroSub -TimeCreated ([datetime]'2026-11-18 14:06:00')
+        $r.FailureReason | Should Be 'Account is currently locked out'
+    }
+
+    It 'ConvertFrom-CcdcQuserText parses the current session (marked with >), an active RDP session, and a disconnected one with no session name' {
+        $lines = @(
+            ' USERNAME              SESSIONNAME        ID  STATE   IDLE TIME  LOGON TIME',
+            '>administrator         console             1  Active          .  11/18/2026 2:30 PM',
+            ' bob                   rdp-tcp#3           2  Active       5:23  11/18/2026 9:15 AM',
+            ' alice                                     3  Disc         1:02  11/17/2026 4:45 PM'
+        )
+        $r = @(ConvertFrom-CcdcQuserText -Lines $lines)
+        $r.Count | Should Be 3
+        $r[0].Username | Should Be 'administrator'
+        $r[0].IsCurrentSession | Should Be $true
+        $r[0].SessionName | Should Be 'console'
+        $r[1].Username | Should Be 'bob'
+        $r[1].SessionName | Should Be 'rdp-tcp#3'
+        $r[1].State | Should Be 'Active'
+        $r[2].Username | Should Be 'alice'
+        $r[2].SessionName | Should Be ''
+        $r[2].State | Should Be 'Disc'
+        $r[2].Id | Should Be 3
+    }
+    It 'ConvertFrom-CcdcQuserText is empty- and header-only-safe, and never throws on an unrecognised line' {
+        @(ConvertFrom-CcdcQuserText -Lines $null).Count | Should Be 0
+        @(ConvertFrom-CcdcQuserText -Lines @(' USERNAME              SESSIONNAME        ID  STATE   IDLE TIME  LOGON TIME')).Count | Should Be 0
+        { ConvertFrom-CcdcQuserText -Lines @('No User exists for *') } | Should Not Throw
+        @(ConvertFrom-CcdcQuserText -Lines @('No User exists for *')).Count | Should Be 0
+    }
+}
+
+Describe 'live Kerberoasting / AS-REP-roasting detection helpers (Invoke-ThreatHunt.ps1)' {
+    BeforeAll { Import-Module (Join-Path $script:RepoRoot 'modules\Common.psm1') -Force }
+
+    $script:Event4769Rc4 = @'
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>4769</EventID></System><EventData><Data Name="TargetUserName">svc_web@LAB.LOCAL</Data><Data Name="TargetDomainName">LAB.LOCAL</Data><Data Name="ServiceName">svc_sql</Data><Data Name="ServiceSid">S-1-5-21-1-2-3-1105</Data><Data Name="TicketOptions">0x40810000</Data><Data Name="TicketEncryptionType">0x17</Data><Data Name="IpAddress">::ffff:172.20.240.50</Data><Data Name="IpPort">51000</Data><Data Name="Status">0x0</Data></EventData></Event>
+'@
+    $script:Event4769Aes = @'
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>4769</EventID></System><EventData><Data Name="TargetUserName">alice@LAB.LOCAL</Data><Data Name="TargetDomainName">LAB.LOCAL</Data><Data Name="ServiceName">svc_web</Data><Data Name="TicketEncryptionType">0x12</Data><Data Name="IpAddress">::ffff:172.20.240.51</Data><Data Name="Status">0x0</Data></EventData></Event>
+'@
+    $script:Event4769ComputerRc4 = @'
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>4769</EventID></System><EventData><Data Name="TargetUserName">alice@LAB.LOCAL</Data><Data Name="ServiceName">LABWKS$</Data><Data Name="TicketEncryptionType">0x17</Data><Data Name="Status">0x0</Data></EventData></Event>
+'@
+    $script:Event4768NoPreAuth = @'
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>4768</EventID></System><EventData><Data Name="TargetUserName">olduser</Data><Data Name="TargetDomainName">LAB.LOCAL</Data><Data Name="ServiceName">krbtgt</Data><Data Name="TicketEncryptionType">0x17</Data><Data Name="PreAuthType">0</Data><Data Name="IpAddress">::ffff:172.20.240.50</Data><Data Name="Status">0x0</Data></EventData></Event>
+'@
+    $script:Event4768Normal = @'
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>4768</EventID></System><EventData><Data Name="TargetUserName">bob</Data><Data Name="TargetDomainName">LAB.LOCAL</Data><Data Name="ServiceName">krbtgt</Data><Data Name="TicketEncryptionType">0x12</Data><Data Name="PreAuthType">2</Data><Data Name="IpAddress">::ffff:172.20.240.51</Data><Data Name="Status">0x0</Data></EventData></Event>
+'@
+
+    It 'ConvertFrom-CcdcKerberosServiceTicketEventXml strips the @REALM suffix and flags RC4 as weak encryption' {
+        $r = ConvertFrom-CcdcKerberosServiceTicketEventXml -Xml $script:Event4769Rc4 -TimeCreated ([datetime]'2026-12-08 10:00:00')
+        $r.Account | Should Be 'svc_web'
+        $r.ServiceName | Should Be 'svc_sql'
+        $r.IsWeakEncryption | Should Be $true
+        $r.IsComputerAccount | Should Be $false
+        $r.Success | Should Be $true
+    }
+    It 'ConvertFrom-CcdcKerberosServiceTicketEventXml does not call AES encryption weak' {
+        (ConvertFrom-CcdcKerberosServiceTicketEventXml -Xml $script:Event4769Aes -TimeCreated (Get-Date)).IsWeakEncryption | Should Be $false
+    }
+    It 'ConvertFrom-CcdcKerberosServiceTicketEventXml recognises a computer-account service name (trailing $)' {
+        (ConvertFrom-CcdcKerberosServiceTicketEventXml -Xml $script:Event4769ComputerRc4 -TimeCreated (Get-Date)).IsComputerAccount | Should Be $true
+    }
+    It 'ConvertFrom-CcdcKerberosServiceTicketEventXml exposes the raw Status text, not just the Success boolean' {
+        (ConvertFrom-CcdcKerberosServiceTicketEventXml -Xml $script:Event4769Rc4 -TimeCreated (Get-Date)).Status | Should Be '0x0'
+    }
+    It 'Test-CcdcForgedTicketStatus flags 0x1F (KRB_AP_ERR_BAD_INTEGRITY, the Golden/Silver Ticket tell), case- and whitespace-insensitively, and nothing else' {
+        Test-CcdcForgedTicketStatus -Status '0x1F' | Should Be $true
+        Test-CcdcForgedTicketStatus -Status ' 0x1f ' | Should Be $true
+        Test-CcdcForgedTicketStatus -Status '0x0' | Should Be $false
+        Test-CcdcForgedTicketStatus -Status '0x20' | Should Be $false
+        Test-CcdcForgedTicketStatus -Status '' | Should Be $false
+        Test-CcdcForgedTicketStatus -Status $null | Should Be $false
+    }
+    It 'ConvertFrom-CcdcKerberosTgtEventXml flags PreAuthType 0 as no-pre-auth (AS-REP roastable), and PreAuthType 2 as normal' {
+        $noPreAuth = ConvertFrom-CcdcKerberosTgtEventXml -Xml $script:Event4768NoPreAuth -TimeCreated (Get-Date)
+        $noPreAuth.Account | Should Be 'olduser'
+        $noPreAuth.NoPreAuth | Should Be $true
+        (ConvertFrom-CcdcKerberosTgtEventXml -Xml $script:Event4768Normal -TimeCreated (Get-Date)).NoPreAuth | Should Be $false
+    }
+
+    It 'Get-CcdcKerberoastingBurst flags an account that hit 3+ distinct services with weak encryption, not one that hit fewer' {
+        $tickets = @(
+            [pscustomobject]@{ Account = 'kali'; ServiceName = 'svc_a'; IsWeakEncryption = $true; IsComputerAccount = $false; Success = $true }
+            [pscustomobject]@{ Account = 'kali'; ServiceName = 'svc_b'; IsWeakEncryption = $true; IsComputerAccount = $false; Success = $true }
+            [pscustomobject]@{ Account = 'kali'; ServiceName = 'svc_c'; IsWeakEncryption = $true; IsComputerAccount = $false; Success = $true }
+            [pscustomobject]@{ Account = 'alice'; ServiceName = 'svc_a'; IsWeakEncryption = $true; IsComputerAccount = $false; Success = $true }
+        )
+        $hits = @(Get-CcdcKerberoastingBurst -Tickets $tickets -Threshold 3)
+        $hits.Count | Should Be 1
+        $hits[0].Account | Should Be 'kali'
+        $hits[0].ServiceCount | Should Be 3
+    }
+    It 'Get-CcdcKerberoastingBurst ignores computer accounts and failed/AES tickets even if there are many of them' {
+        $tickets = @(
+            [pscustomobject]@{ Account = 'labwks$'; ServiceName = 'svc_a'; IsWeakEncryption = $true; IsComputerAccount = $true; Success = $true }
+            [pscustomobject]@{ Account = 'labwks$'; ServiceName = 'svc_b'; IsWeakEncryption = $true; IsComputerAccount = $true; Success = $true }
+            [pscustomobject]@{ Account = 'labwks$'; ServiceName = 'svc_c'; IsWeakEncryption = $true; IsComputerAccount = $true; Success = $true }
+            [pscustomobject]@{ Account = 'bob'; ServiceName = 'svc_a'; IsWeakEncryption = $false; IsComputerAccount = $false; Success = $true }
+            [pscustomobject]@{ Account = 'bob'; ServiceName = 'svc_b'; IsWeakEncryption = $false; IsComputerAccount = $false; Success = $true }
+            [pscustomobject]@{ Account = 'bob'; ServiceName = 'svc_c'; IsWeakEncryption = $false; IsComputerAccount = $false; Success = $true }
+            [pscustomobject]@{ Account = 'carol'; ServiceName = 'svc_a'; IsWeakEncryption = $true; IsComputerAccount = $false; Success = $false }
+            [pscustomobject]@{ Account = 'carol'; ServiceName = 'svc_b'; IsWeakEncryption = $true; IsComputerAccount = $false; Success = $false }
+            [pscustomobject]@{ Account = 'carol'; ServiceName = 'svc_c'; IsWeakEncryption = $true; IsComputerAccount = $false; Success = $false }
+        )
+        @(Get-CcdcKerberoastingBurst -Tickets $tickets -Threshold 3).Count | Should Be 0
+    }
+
+    It 'Get-CcdcShortHash is stable for the same input and different for different input, and never throws on empty/null' {
+        (Get-CcdcShortHash -Text 'abc') | Should Be (Get-CcdcShortHash -Text 'abc')
+        (Get-CcdcShortHash -Text 'abc') | Should Not Be (Get-CcdcShortHash -Text 'abd')
+        (Get-CcdcShortHash -Text '') | Should Be 'none'
+        (Get-CcdcShortHash -Text $null) | Should Be 'none'
+    }
+
+    It 'Get-CcdcKeyCredentialFingerprint returns null for no key credentials, and is order-independent for the same set' {
+        (Get-CcdcKeyCredentialFingerprint -SamAccountName 'alice' -KeyCredentialLink @()) | Should Be $null
+        (Get-CcdcKeyCredentialFingerprint -SamAccountName 'alice' -KeyCredentialLink $null) | Should Be $null
+        $a = Get-CcdcKeyCredentialFingerprint -SamAccountName 'alice' -KeyCredentialLink @('B:828:aaa:CN=alice', 'B:828:bbb:CN=alice')
+        $b = Get-CcdcKeyCredentialFingerprint -SamAccountName 'alice' -KeyCredentialLink @('B:828:bbb:CN=alice', 'B:828:aaa:CN=alice')
+        $a | Should Be $b
+        $a | Should Match '^alice\|count:2\|sha:'
+    }
+    It 'Get-CcdcKeyCredentialFingerprint changes when the actual value changes, not just the count' {
+        $before = Get-CcdcKeyCredentialFingerprint -SamAccountName 'alice' -KeyCredentialLink @('B:828:aaa:CN=alice')
+        $after = Get-CcdcKeyCredentialFingerprint -SamAccountName 'alice' -KeyCredentialLink @('B:828:zzz:CN=alice')
+        $before | Should Not Be $after
+    }
+
+    It 'Get-CcdcDelegationStateText returns null for an object with no delegation configured at all' {
+        (Get-CcdcDelegationStateText -SamAccountName 'alice' -TrustedForDelegation $false -AllowedToDelegateTo @() -RbcdRawValue '') | Should Be $null
+    }
+    It 'Get-CcdcDelegationStateText reflects unconstrained delegation' {
+        (Get-CcdcDelegationStateText -SamAccountName 'LABWEB$' -TrustedForDelegation $true -AllowedToDelegateTo @() -RbcdRawValue '') | Should Match 'unconstrained:True'
+    }
+    It 'Get-CcdcDelegationStateText sorts constrained-delegation SPNs so order never causes a false diff' {
+        $a = Get-CcdcDelegationStateText -SamAccountName 'svc' -TrustedForDelegation $false -AllowedToDelegateTo @('b/two', 'a/one') -RbcdRawValue ''
+        $b = Get-CcdcDelegationStateText -SamAccountName 'svc' -TrustedForDelegation $false -AllowedToDelegateTo @('a/one', 'b/two') -RbcdRawValue ''
+        $a | Should Be $b
+    }
+    It 'Get-CcdcDelegationStateText changes when the RBCD value changes' {
+        $before = Get-CcdcDelegationStateText -SamAccountName 'svc' -TrustedForDelegation $false -AllowedToDelegateTo @() -RbcdRawValue 'sid-blob-1'
+        $after = Get-CcdcDelegationStateText -SamAccountName 'svc' -TrustedForDelegation $false -AllowedToDelegateTo @() -RbcdRawValue 'sid-blob-2'
+        $before | Should Not Be $after
+        $before | Should Match 'rbcd:'
+    }
+}
+
 Describe 'Test-CcdcStaleAccount' {
     BeforeAll {
         Import-Module (Join-Path $script:RepoRoot 'modules\Common.psm1') -Force

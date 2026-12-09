@@ -242,6 +242,76 @@ this case (`Get-CcdcScoredServiceList` in `Common.psm1`), so it isn't
   solves "don't let the tool's own design silently hide the one pass
   where a human could still have caught it."
 
+  A second, DC/AD-specific layer covers techniques that don't need
+  credential theft to get started. Live Kerberoasting and AS-REP-roasting
+  detection (DC-only, gated on `Test-CcdcDomainController` so it can't
+  misfire on a member server) reads 4769/4768 events since the last pass
+  and flags weak-encryption service tickets and no-preauth accounts
+  individually, plus a BURST (one account, 3+ distinct services in a
+  pass) or a SWEEP (3+ distinct no-preauth accounts) as the stronger tell
+  that a tool, not normal use, produced them — the exact field names
+  (`TargetUserName`, `ServiceName`, `TicketEncryptionType`,
+  `PreAuthType`, ...) were confirmed against the real 4769/4768 schemas
+  on Microsoft Learn rather than assumed. Diffed, through the same
+  `Get-CcdcNewItems` primitive everything else uses: Shadow Credentials
+  (`msDS-KeyCredentialLink`), a stealthy persistence/escalation technique
+  that bypasses password- and group-membership-based monitoring entirely
+  — fingerprinted (sorted, then hashed) so a brand-new link and a swapped
+  value are both caught; delegation-state changes across all three
+  delegation types (unconstrained, constrained, resource-based) combined
+  into one fingerprint per computer/user; and AdminSDHolder's own ACL,
+  since SDProp reapplies it to every protected-group member roughly
+  hourly, making a planted ACE there a durable backdoor that the existing
+  one-time `DCSYNC_RIGHTS`-style audit would only ever catch once, not on
+  every later pass.
+
+- **Logon watch.** `modules/Invoke-LogonWatch.ps1` — the detail view
+  `Invoke-ThreatHunt.ps1`'s own logon summary deliberately doesn't give:
+  that module only ever reports a count ("3 failed logons since last
+  check"), which is enough to notice something happened but not enough to
+  write an incident report. This module lists every 4624 (success) and
+  4625 (failure) by name — who, succeeded or failed, logon type (by name,
+  not number), source IP or workstation, and for a failure, the reason
+  decoded from the actual NTSTATUS code Windows logged (bad password,
+  account disabled, locked out, ...) straight from Microsoft's own 4625
+  schema docs rather than guessed — plus who's logged on interactively
+  right now (`quser`, parsed; there's no structured cmdlet for this).
+  Every event field is read by name from the event's own XML
+  (`<Data Name="...">`), never by a remembered `.Properties[]` index,
+  since the documented field order has already changed once between
+  event versions (see 4624's own version history) and a positional read
+  is one Windows update away from silently showing the wrong field.
+  Successful Network/Service/Batch logons (the constant background noise
+  a domain-joined box produces just existing) are counted but not listed
+  individually by default — `-IncludeNetworkLogons` shows every one —
+  since otherwise they'd bury the Interactive/RDP activity an actual
+  person caused; failures are always listed regardless of type.
+  `-Continuous -IntervalMinutes` runs it as a standing watch in its own
+  window, same pattern as the threat hunter but a shorter default
+  interval (2 minutes, not 10), since logon activity is exactly the kind
+  of thing worth near-real-time awareness of. Built directly from the
+  CCDC scoring model: red team's own actions are already logged and
+  scored, and the points come back for the blue team correctly finding
+  and reporting what happened — which needs the who/when/where/why, not
+  just a count.
+
+  `-CheckForgedTickets` (DC only, via the shared `Test-CcdcDomainController`
+  gate) is a deliberate exception to this module's "every pass" design:
+  an after-incident check, not a routine one, for when a Golden or Silver
+  Ticket is specifically suspected. It scans 4769 events in the chosen
+  window for Status `0x1F` (`KRB_AP_ERR_BAD_INTEGRITY`, confirmed against
+  Microsoft's own 4769 monitoring guidance) — the KDC decrypted a
+  presented ticket with a different key than the one it was built with,
+  exactly what happens when a ticket is forged with a stolen krbtgt or
+  service key. Reuses the same event parser the live Kerberoasting
+  detection already built in `Invoke-ThreatHunt.ps1`, rather than a
+  second one, and points at `KRBTGT_PASSWORD_AGE` in the known-exploit
+  audit on a hit. Not folded into the live threat hunt's own diffing: a
+  one-off forged ticket from days ago has likely already scrolled past
+  any "since last pass" window by the time anyone goes looking for it,
+  and treating 0x1F as routine would normalize a signal that should
+  always get a second look, not just the first time it's seen.
+
 - **Sysmon + Splunk Universal Forwarder.** `modules/Install-Sysmon.ps1`
   and `modules/Install-SplunkForwarder.ps1` — local-host scope (see "Why
   per-host, not fleet-wide" below), not the originally-imagined
@@ -593,10 +663,32 @@ this case (`Get-CcdcScoredServiceList` in `Common.psm1`), so it isn't
   `ms-DS-MachineAccountQuota`, AS-REP roasting, Kerberoasting, unconstrained
   delegation, resource-based constrained delegation, DCSync replication
   rights held outside the expected default holders, a leftover Group Policy
-  Preferences password in SYSVOL, LDAP signing), credential-theft settings (WDigest, LSA protection,
-  LM/NTLMv1, SMBv1, SMB signing, LLMNR, NBT-NS, anonymous enumeration), and
+  Preferences password in SYSVOL, LDAP signing, "Audit Directory Service
+  Changes" left off — the gap that lets DCSync leave zero trace even if
+  the replication-rights check above comes back clean), credential-theft
+  settings (WDigest, LSA protection, LM/NTLMv1, SMBv1, SMB signing, LLMNR,
+  NBT-NS, anonymous enumeration, PowerShell Script Block Logging off —
+  the same reasoning as the audit-policy gap: a clean box can still be
+  one where nothing run through PowerShell leaves a record), and
   local-escalation settings (AlwaysInstallElevated, unquoted service paths,
-  readable SAM/SYSTEM hives, PowerShell 2.0, Guest, RDP without NLA).
+  readable SAM/SYSTEM hives, PowerShell 2.0, Guest, RDP without NLA), a
+  krbtgt-password-age check (its hash is what a Golden Ticket is forged
+  with, and a ticket built from it carries no expiration tied to a
+  password change — so staleness here is a direct measure of how long a
+  past, undiscovered theft would still be exploitable today), and two AD
+  CS (certificate services) template misconfigurations, ESC1 and ESC4
+  from the public "Certified Pre-Owned" research — read forest-wide from
+  the Configuration partition (`CN=Certificate Templates,...`), so this
+  works from any domain-joined box with RSAT, not just a CA. Both
+  gracefully report "unknown" rather than a false clean when no AD CS
+  enrollment service exists in the forest yet, which is deliberate: this
+  team's confirmed real topology (so far, from an Invitational, not the
+  actual competition) has no CA, but the actual topology is confirmed
+  only the week of the competition and could add one, so this has to
+  degrade gracefully rather than be skipped entirely. The exact AD
+  attribute names, bit flags (`msPKI-Certificate-Name-Flag` bit 0x1,
+  `msPKI-Enrollment-Flag` bit 0x2), and the Enroll extended-right GUID
+  were confirmed against Microsoft's own AD schema docs, not assumed.
   Read-only by default; `-Fix` applies only `SafeFix` catalogue entries,
   `-IncludeRiskyFixes` is a separate, deliberate opt-in for the ones that
   can need a reboot or break something depending on the weak setting.
@@ -630,6 +722,47 @@ this case (`Get-CcdcScoredServiceList` in `Common.psm1`), so it isn't
   `Invoke-ConfigBaseline.ps1`: that module fingerprints the zone FILES on
   disk (catching the rename-with-a-trailing-space attack a returning
   competitor described), this one looks at the DNS server's own settings.
+
+- **Linux reference audit.** `modules/audit-linux-host.sh` — the
+  Windows AD/DNS lead's own quick check that the three Linux boxes (Rocky
+  Ecom, Ubuntu Mail, Debian Splunk) have the basics covered, not a
+  hardening tool and not a replacement for whoever actually owns each box
+  (Lily/Wyatt/Tanner per the team roster). Deliberately read-only — every
+  command only reads state, there is nothing to back up or revert.
+  Auto-detects which role a box looks like by what's installed/running,
+  but runs every check regardless of that guess, so an unexpected service
+  shows up instead of being silently skipped; `-r` only overrides the
+  label used in the summary and the expected-port comparison. Reports
+  firewall state (firewalld/ufw/nft/iptables, whichever is active),
+  `sshd_config`'s risk-relevant settings, listening ports against the
+  pack's expected scored ports for that role, UID-0 accounts and
+  `sudoers`/empty-password entries, the full persistence surface (cron,
+  systemd timers, every `authorized_keys`), role service health
+  (Postfix/Dovecot, the web server, `splunkd`), and a narrowing (not a
+  verdict) scan of common web roots for recently modified files and a
+  small inline set of code-execution-shaped indicator strings — same
+  spirit as the IIS module's `webshell-indicators.txt`, kept inline
+  instead of fetched from the rest of the toolkit since this script is
+  meant to stand alone on a box that may not have anything else from this
+  repo on it. Everything printed also lands in a timestamped report file
+  via `exec > >(tee ...)`, the bash equivalent of every PowerShell
+  module's own session transcript. Meant to be run interactively, by a
+  human who already SSH'd in — not piped in automated over SSH from
+  Windows, since native `ssh.exe` password automation against these lab
+  boxes has already proven unreliable (see the lab-rebuild notes); the
+  box's own real internet access (confirmed in the pack, for research and
+  patches) makes curling this file's raw URL from the repo the fastest
+  way to get it onto a box, since the repo is already public. Syntax- and
+  smoke-tested under a real bash (WSL), including one real bug the smoke
+  test caught: the web-root indicator loop originally spliced each
+  indicator string into a `sed` replacement, which broke on the one
+  indicator containing `/` (`/bin/sh -c`) because `/` is also sed's own
+  delimiter — fixed by switching to `printf '%s'`, which has no delimiter
+  to collide with. **Not yet run against the real `CcdcLab-MAIL`/`-ECOM`/
+  `-SPLUNK` VMs** — the smoke test only proves it runs end-to-end on *a*
+  Linux box, not that its Rocky/Ubuntu/Debian-specific assumptions
+  (service names, firewall tool, web root paths) are right; that needs a
+  live run against the actual three before trusting it under pressure.
 
 ### Why per-host, not fleet-wide
 

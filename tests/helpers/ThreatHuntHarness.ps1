@@ -64,9 +64,41 @@ function global:Get-ADGroupMember {
 }
 function global:Get-ADUser {
     param($Filter, $Properties, $ErrorAction)
-    $u = @([pscustomobject]@{ SamAccountName = 'alice'; Created = (Get-Date).AddDays(-30) })
-    if ($global:Pass -eq 2) { $u += [pscustomobject]@{ SamAccountName = 'freshaccount'; Created = (Get-Date) } }
+    # Shadow Credentials scenario: alice is a clean, pre-existing account on
+    # pass 1 (no msDS-KeyCredentialLink at all); on pass 2 she suddenly has
+    # one, as if red team backdoored an already-legitimate account rather
+    # than creating an obviously-new one.
+    $alice = [pscustomobject]@{ SamAccountName = 'alice'; Created = (Get-Date).AddDays(-30); 'msDS-KeyCredentialLink' = $null; 'msDS-AllowedToDelegateTo' = $null; 'msDS-AllowedToActOnBehalfOfOtherIdentity' = $null }
+    if ($global:Pass -eq 2) { $alice.'msDS-KeyCredentialLink' = @('B:828:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:CN=alice,CN=Users,DC=corp,DC=test') }
+    $u = @($alice)
+    if ($global:Pass -eq 2) { $u += [pscustomobject]@{ SamAccountName = 'freshaccount'; Created = (Get-Date); 'msDS-KeyCredentialLink' = $null; 'msDS-AllowedToDelegateTo' = $null; 'msDS-AllowedToActOnBehalfOfOtherIdentity' = $null } }
     $u
+}
+function global:Get-ADComputer {
+    param($Filter, $Properties, $ErrorAction)
+    # Delegation scenario: LABWEB$ carries no delegation at all on pass 1;
+    # on pass 2 it has been granted unconstrained delegation, as if red
+    # team (or an ordinary user, via the default MachineAccountQuota) set
+    # it up mid-round.
+    $web = [pscustomobject]@{ Name = 'LABWEB'; SamAccountName = 'LABWEB$'; TrustedForDelegation = $false; 'msDS-AllowedToDelegateTo' = $null; 'msDS-AllowedToActOnBehalfOfOtherIdentity' = $null; 'msDS-KeyCredentialLink' = $null }
+    if ($global:Pass -eq 2) { $web.TrustedForDelegation = $true }
+    @($web)
+}
+function global:Get-ADDomainController {
+    param($Filter, $ErrorAction)
+    @()
+}
+function global:Get-Acl {
+    param($Path, $ErrorAction)
+    if ("$Path" -notmatch '^AD:\\') { return (Microsoft.PowerShell.Management\Get-Acl @PSBoundParameters) }
+    $aces = @(
+        [pscustomobject]@{ IdentityReference = 'NT AUTHORITY\SYSTEM'; AccessControlType = 'Allow'; ActiveDirectoryRights = 'GenericAll' }
+        [pscustomobject]@{ IdentityReference = 'CORP\Domain Admins'; AccessControlType = 'Allow'; ActiveDirectoryRights = 'GenericAll' }
+    )
+    if ($global:Pass -eq 2) {
+        $aces += [pscustomobject]@{ IdentityReference = 'CORP\backdoor'; AccessControlType = 'Allow'; ActiveDirectoryRights = 'GenericAll' }
+    }
+    [pscustomobject]@{ Access = $aces }
 }
 function global:Get-GPO {
     param([switch]$All, $ErrorAction)
@@ -154,12 +186,59 @@ function global:Get-ItemProperty {
     if ($global:Pass -eq 2) { $o | Add-Member -NotePropertyName 'Beacon' -NotePropertyValue 'C:\Users\Public\b.exe' }
     $o
 }
+function global:New-FakeEventRecord {
+    param([string]$Xml, [datetime]$TimeCreated)
+    $o = [pscustomobject]@{ TimeCreated = $TimeCreated }
+    $o | Add-Member -MemberType ScriptMethod -Name ToXml -Value { $Xml }.GetNewClosure()
+    $o
+}
 function global:Get-WinEvent {
     param($FilterHashtable, $MaxEvents, $ErrorAction)
-    if ($global:Tampered -and $FilterHashtable -and $FilterHashtable['Id'] -eq 1102) {
-        # Event 1102 is "the Security log was cleared", and it is the one
-        # an attacker generates on the way out.
-        return [pscustomobject]@{ TimeCreated = (Get-Date).AddMinutes(-5) }
+    if ($FilterHashtable -and $FilterHashtable['Id'] -eq 1102) {
+        if ($global:Tampered) {
+            # Event 1102 is "the Security log was cleared", and it is the
+            # one an attacker generates on the way out.
+            return [pscustomobject]@{ TimeCreated = (Get-Date).AddMinutes(-5) }
+        }
+        return
+    }
+    if ($FilterHashtable -and $FilterHashtable['Id'] -eq 4769) {
+        # Kerberoasting scenario: 'kaliuser' requests RC4 tickets for THREE
+        # different services (a burst -- real Kerberoasting tooling asks
+        # for every SPN it can find), plus one isolated RC4 ticket for a
+        # different account (below the burst threshold, so only the
+        # individual-ticket WARN should fire for it, not the burst ERROR),
+        # plus one ordinary AES ticket that must never be flagged at all.
+        $xmlFor = {
+            param($user, $svc, $enc)
+            "<Event xmlns=`"http://schemas.microsoft.com/win/2004/08/events/event`"><System><EventID>4769</EventID></System><EventData><Data Name=`"TargetUserName`">$user@CORP.TEST</Data><Data Name=`"ServiceName`">$svc</Data><Data Name=`"TicketEncryptionType`">$enc</Data><Data Name=`"Status`">0x0</Data></EventData></Event>"
+        }
+        $now = Get-Date
+        return @(
+            New-FakeEventRecord -Xml (& $xmlFor 'kaliuser' 'svc_sql' '0x17') -TimeCreated $now
+            New-FakeEventRecord -Xml (& $xmlFor 'kaliuser' 'svc_web' '0x17') -TimeCreated $now
+            New-FakeEventRecord -Xml (& $xmlFor 'kaliuser' 'svc_mail' '0x17') -TimeCreated $now
+            New-FakeEventRecord -Xml (& $xmlFor 'bob' 'svc_sql' '0x17') -TimeCreated $now
+            New-FakeEventRecord -Xml (& $xmlFor 'alice' 'svc_web' '0x12') -TimeCreated $now
+        )
+    }
+    if ($FilterHashtable -and $FilterHashtable['Id'] -eq 4768) {
+        # AS-REP-roasting scenario: three DIFFERENT accounts issued a TGT
+        # with no pre-authentication at all in the same pass -- a sweep
+        # across many accounts is what the tool does (it needs no
+        # credentials to try), not normal login traffic. Plus one ordinary
+        # pre-authenticated TGT that must never be flagged.
+        $xmlFor = {
+            param($user, $preauth)
+            "<Event xmlns=`"http://schemas.microsoft.com/win/2004/08/events/event`"><System><EventID>4768</EventID></System><EventData><Data Name=`"TargetUserName`">$user</Data><Data Name=`"PreAuthType`">$preauth</Data><Data Name=`"Status`">0x0</Data></EventData></Event>"
+        }
+        $now = Get-Date
+        return @(
+            New-FakeEventRecord -Xml (& $xmlFor 'olduser1' '0') -TimeCreated $now
+            New-FakeEventRecord -Xml (& $xmlFor 'olduser2' '0') -TimeCreated $now
+            New-FakeEventRecord -Xml (& $xmlFor 'olduser3' '0') -TimeCreated $now
+            New-FakeEventRecord -Xml (& $xmlFor 'bob' '2') -TimeCreated $now
+        )
     }
 }
 function global:Get-CimInstance {

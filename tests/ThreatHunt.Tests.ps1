@@ -95,6 +95,17 @@ Describe 'Invoke-ThreatHunt: first pass with red team already present' {
         if (-not $script:Engine) { return }
         (Test-Path (Join-Path $script:Work 'logs\threat-hunt-state.json')) | Should Be $true
     }
+    It 'baselines Shadow Credentials, delegation state and the AdminSDHolder ACL too (clean on pass 1 -- nothing planted yet)' {
+        if (-not $script:Engine) { return }
+        (Test-LogHas $script:Pass1 'UNVERIFIED.*accounts with a Shadow Credential') | Should Be $false
+        (Test-LogHas $script:Pass1 'UNVERIFIED.*objects with delegation already configured') | Should Be $false
+        (Test-LogHas $script:Pass1 'UNVERIFIED.*AdminSDHolder ACL entries') | Should Be $true
+    }
+    It 'skips live Kerberoasting/AS-REP detection on a member server -- 4768/4769 only ever generate on a DC' {
+        if (-not $script:Engine) { return }
+        (Test-LogHas $script:Pass1 'Not a domain controller.*skipping live Kerberoasting') | Should Be $true
+        (Test-LogHas $script:Pass1 'kaliuser requested') | Should Be $false
+    }
 }
 
 Describe 'Invoke-ThreatHunt: second pass shows only what changed' {
@@ -131,6 +142,18 @@ Describe 'Invoke-ThreatHunt: second pass shows only what changed' {
         if (-not $script:Engine) { return }
         (Test-LogHas $script:Pass2 '\[ERROR\].*known default C2 port: 4444') | Should Be $true
         (Test-LogHas $script:Pass2 'New listening port since last check: 4444') | Should Be $false
+    }
+    It 'catches Shadow Credentials appearing on an EXISTING, previously-clean account (alice), not just a brand-new one' {
+        if (-not $script:Engine) { return }
+        (Test-LogHas $script:Pass2 '\[ERROR\].*Shadow Credentials changed or appeared on an account since last check: alice') | Should Be $true
+    }
+    It 'catches a computer account newly granted unconstrained delegation' {
+        if (-not $script:Engine) { return }
+        (Test-LogHas $script:Pass2 '\[ERROR\].*Delegation configuration changed since last check: LABWEB\$\|unconstrained:True') | Should Be $true
+    }
+    It 'catches a new ACE added to AdminSDHolder, which SDProp would otherwise silently keep reapplying' {
+        if (-not $script:Engine) { return }
+        (Test-LogHas $script:Pass2 "\[ERROR\].*AdminSDHolder's ACL gained an entry since last check: CORP\\backdoor") | Should Be $true
     }
 }
 
@@ -230,5 +253,23 @@ Describe 'Invoke-ThreatHunt: on a domain controller' {
         if (-not $script:Engine) { return }
         (Test-LogHas $script:DcPass '@@DONE@@') | Should Be $true
         (Test-LogHas $script:DcPass 'Failures \(fix these first\)') | Should Be $false
+    }
+    It 'flags a live Kerberoasting burst: one account hitting 3 different services with weak encryption' {
+        if (-not $script:Engine) { return }
+        (Test-LogHas $script:DcPass 'kaliuser requested a weakly-encrypted .* service ticket for .svc_sql.') | Should Be $true
+        (Test-LogHas $script:DcPass 'kaliuser requested a weakly-encrypted .* service ticket for .svc_web.') | Should Be $true
+        (Test-LogHas $script:DcPass '\[ERROR\].*kaliuser requested weakly-encrypted service tickets for 3 DIFFERENT services') | Should Be $true
+    }
+    It 'flags an isolated weak ticket without crying "burst" for it, and never flags a normal AES ticket' {
+        if (-not $script:Engine) { return }
+        (Test-LogHas $script:DcPass 'bob requested a weakly-encrypted .* service ticket for .svc_sql.') | Should Be $true
+        (Test-LogHas $script:DcPass 'bob requested weakly-encrypted service tickets for \d+ DIFFERENT services') | Should Be $false
+        (Test-LogHas $script:DcPass 'alice requested a weakly-encrypted') | Should Be $false
+    }
+    It 'flags an AS-REP-roasting sweep: 3+ different accounts issued a no-pre-auth TGT in one pass' {
+        if (-not $script:Engine) { return }
+        (Test-LogHas $script:DcPass 'olduser1 was issued a Kerberos TGT with NO pre-authentication') | Should Be $true
+        (Test-LogHas $script:DcPass '\[ERROR\].*3 DIFFERENT accounts were issued no-pre-auth TGTs') | Should Be $true
+        (Test-LogHas $script:DcPass 'bob was issued a Kerberos TGT with NO pre-authentication') | Should Be $false
     }
 }
